@@ -1,0 +1,564 @@
+using System.Collections.Specialized;
+using System.Drawing;
+using System.Runtime.InteropServices;
+using HizliBaglan.Core.Protocol;
+using HizliBaglan.Core.Security;
+using HizliBaglan.Technician.Services;
+
+namespace HizliBaglan.Technician.UI;
+
+public sealed class RemoteViewerForm : Form
+{
+    private const int WM_CLIPBOARDUPDATE = 0x031D;
+    private const int WM_KEYDOWN = 0x0100;
+    private const int WM_KEYUP = 0x0101;
+    private const int WM_SYSKEYDOWN = 0x0104;
+    private const int WM_SYSKEYUP = 0x0105;
+    private const long AutoDownloadMaxBytes = 50L * 1024 * 1024;
+
+    private readonly RemoteSession _session;
+    private readonly RemoteCanvasControl _canvas = new();
+    private readonly ComboBox _cmbMonitor = new();
+    private readonly ComboBox _cmbQuality = new();
+    private readonly Button _btnScale = new();
+    private readonly Label _lblStats = new();
+    private readonly Panel _pnlPromptBanner = new();
+    private readonly Label _lblPromptText = new();
+    private readonly Button _btnPromptDownload = new();
+    private readonly Panel _pnlTransferBar = new();
+    private readonly ProgressBar _transferProgress = new();
+    private readonly Label _lblTransferText = new();
+    private readonly System.Windows.Forms.Timer _statsTimer = new() { Interval = 1000 };
+    private readonly HashSet<ushort> _pressedKeys = [];
+    private readonly KeyUpMessageFilter _keyUpFilter;
+
+    private uint _pendingPromptBatchId;
+    private long _pendingPromptTotalBytes;
+    private bool _clipboardFromRemote;
+    private DateTime _suppressClipUntilUtc = DateTime.MinValue;
+    private string _lastLocalText = string.Empty;
+    private bool _isFullscreen;
+    private FormWindowState _prevWindowState;
+    private FormBorderStyle _prevBorderStyle;
+    private int _framesThisSecond;
+    private long _lastBytesReceived;
+    private DateTime _lastMouseMoveUtc = DateTime.MinValue;
+    private bool _closingBySessionEnd;
+
+    public RemoteViewerForm(RemoteSession session)
+    {
+        _session = session;
+        _keyUpFilter = new KeyUpMessageFilter(this);
+        Text = $"AtoRemoteSupport — {session.HostMachineName} ({AuthCrypto.FormatDeviceId(session.DeviceId)})";
+        Size = new Size(1220, 760);
+        StartPosition = FormStartPosition.CenterScreen;
+        BackColor = Color.FromArgb(18, 21, 27);
+        ForeColor = Color.White;
+        Font = new Font("Segoe UI", 9f);
+        AllowDrop = true;
+        KeyPreview = true;
+
+        BuildUi();
+        HookSessionEvents();
+
+        Application.AddMessageFilter(_keyUpFilter);
+        HandleCreated += (_, _) => AddClipboardFormatListener(Handle);
+        HandleDestroyed += (_, _) => RemoveClipboardFormatListener(Handle);
+        Deactivate += (_, _) => ReleaseAllRemoteKeys();
+        _canvas.LostFocus += (_, _) => ReleaseAllRemoteKeys();
+        _statsTimer.Tick += (_, _) => UpdateStats();
+        _statsTimer.Start();
+    }
+
+    private void BuildUi()
+    {
+        var toolbar = new Panel
+        {
+            Dock = DockStyle.Top,
+            Height = 42,
+            BackColor = Color.FromArgb(30, 35, 44),
+            Padding = new Padding(8, 6, 8, 6)
+        };
+
+        int x = 8;
+        _cmbMonitor.DropDownStyle = ComboBoxStyle.DropDownList;
+        _cmbMonitor.BackColor = Color.FromArgb(44, 50, 62);
+        _cmbMonitor.ForeColor = Color.White;
+        _cmbMonitor.Location = new Point(x, 7);
+        _cmbMonitor.Width = 175;
+        foreach (var m in _session.Monitors) _cmbMonitor.Items.Add(m.Name);
+        if (_cmbMonitor.Items.Count == 0) _cmbMonitor.Items.Add("Ana Ekran");
+        _cmbMonitor.SelectedIndex = 0;
+        _cmbMonitor.SelectedIndexChanged += (_, _) => SendVideoSettings();
+        toolbar.Controls.Add(_cmbMonitor);
+        x += 183;
+
+        _cmbQuality.DropDownStyle = ComboBoxStyle.DropDownList;
+        _cmbQuality.BackColor = Color.FromArgb(44, 50, 62);
+        _cmbQuality.ForeColor = Color.White;
+        _cmbQuality.Location = new Point(x, 7);
+        _cmbQuality.Width = 120;
+        _cmbQuality.Items.AddRange(["Dengeli", "Yüksek Netlik", "Düşük Veri"]);
+        _cmbQuality.SelectedIndex = 0;
+        _cmbQuality.SelectedIndexChanged += (_, _) => SendVideoSettings();
+        toolbar.Controls.Add(_cmbQuality);
+        x += 128;
+
+        _btnScale.Text = "Sığdır";
+        _btnScale.Location = new Point(x, 6);
+        _btnScale.Size = new Size(70, 28);
+        StyleToolbarBtn(_btnScale, Color.FromArgb(52, 62, 80));
+        _btnScale.Click += (_, _) =>
+        {
+            _canvas.FitToScreen = !_canvas.FitToScreen;
+            _btnScale.Text = _canvas.FitToScreen ? "Sığdır" : "1:1";
+        };
+        toolbar.Controls.Add(_btnScale);
+        x += 76;
+
+        var btnAltTab = MakeToolBtn("Alt+Tab", x, 70, () => _session.SendSpecialAction(SpecialActionKind.AltTab));
+        toolbar.Controls.Add(btnAltTab);
+        x += 76;
+
+        var btnTaskMgr = MakeToolBtn("Görev Yön.", x, 86, () => _session.SendSpecialAction(SpecialActionKind.TaskManager));
+        toolbar.Controls.Add(btnTaskMgr);
+        x += 92;
+
+        var btnFiles = MakeToolBtn("Dosya Yöneticisi", x, 115, () =>
+        {
+            using var fm = new FileManagerForm(_session);
+            fm.ShowDialog(this);
+        }, Color.FromArgb(46, 115, 220));
+        toolbar.Controls.Add(btnFiles);
+        x += 121;
+
+        var btnRefresh = MakeToolBtn("Yenile", x, 64, () => _session.SendSpecialAction(SpecialActionKind.RefreshKeyFrame));
+        toolbar.Controls.Add(btnRefresh);
+        x += 70;
+
+        var btnFullscreen = MakeToolBtn("Tam Ekran", x, 84, ToggleFullscreen);
+        toolbar.Controls.Add(btnFullscreen);
+        x += 90;
+
+        var btnResetKeys = MakeToolBtn("Klavye Sıfırla", x, 95, ReleaseAllRemoteKeys);
+        toolbar.Controls.Add(btnResetKeys);
+
+        var btnClose = new Button
+        {
+            Text = "Bağlantıyı Kes",
+            Dock = DockStyle.Right,
+            Width = 112
+        };
+        StyleToolbarBtn(btnClose, Color.FromArgb(180, 45, 55));
+        btnClose.Click += (_, _) => Close();
+        toolbar.Controls.Add(btnClose);
+
+        _lblStats.Dock = DockStyle.Right;
+        _lblStats.Width = 220;
+        _lblStats.TextAlign = ContentAlignment.MiddleRight;
+        _lblStats.ForeColor = Color.FromArgb(165, 215, 255);
+        _lblStats.Text = "0 FPS | 0 KB/s";
+        _lblStats.Padding = new Padding(0, 0, 10, 0);
+        toolbar.Controls.Add(_lblStats);
+
+        Controls.Add(toolbar);
+
+        // Prompt banner for >50MB remote clipboard files
+        _pnlPromptBanner.Dock = DockStyle.Top;
+        _pnlPromptBanner.Height = 36;
+        _pnlPromptBanner.BackColor = Color.FromArgb(40, 85, 145);
+        _pnlPromptBanner.Visible = false;
+        _pnlPromptBanner.Padding = new Padding(10, 4, 10, 4);
+
+        _btnPromptDownload.Text = "Panoya İndir";
+        _btnPromptDownload.Dock = DockStyle.Right;
+        _btnPromptDownload.Width = 110;
+        StyleToolbarBtn(_btnPromptDownload, Color.FromArgb(30, 145, 90));
+        _btnPromptDownload.Click += (_, _) =>
+        {
+            _pnlPromptBanner.Visible = false;
+            _session.RequestClipboardFiles(_pendingPromptBatchId, _pendingPromptTotalBytes);
+        };
+        _pnlPromptBanner.Controls.Add(_btnPromptDownload);
+
+        _lblPromptText.Dock = DockStyle.Fill;
+        _lblPromptText.TextAlign = ContentAlignment.MiddleLeft;
+        _pnlPromptBanner.Controls.Add(_lblPromptText);
+        Controls.Add(_pnlPromptBanner);
+
+        // Bottom transfer bar
+        _pnlTransferBar.Dock = DockStyle.Bottom;
+        _pnlTransferBar.Height = 28;
+        _pnlTransferBar.BackColor = Color.FromArgb(30, 35, 44);
+        _pnlTransferBar.Visible = false;
+        _pnlTransferBar.Padding = new Padding(10, 4, 10, 4);
+        _transferProgress.Dock = DockStyle.Right;
+        _transferProgress.Width = 220;
+        _lblTransferText.Dock = DockStyle.Fill;
+        _lblTransferText.TextAlign = ContentAlignment.MiddleLeft;
+        _pnlTransferBar.Controls.Add(_lblTransferText);
+        _pnlTransferBar.Controls.Add(_transferProgress);
+        Controls.Add(_pnlTransferBar);
+
+        // Canvas
+        _canvas.Dock = DockStyle.Fill;
+        _canvas.AllowDrop = true;
+        _canvas.MouseMove += Canvas_MouseMove;
+        _canvas.MouseDown += Canvas_MouseDown;
+        _canvas.MouseUp += Canvas_MouseUp;
+        _canvas.MouseWheel += Canvas_MouseWheel;
+        _canvas.DragEnter += Canvas_DragEnter;
+        _canvas.DragDrop += Canvas_DragDrop;
+        _canvas.RawKeyEvent += (vk, scan, isUp, ext) =>
+        {
+            if (isUp)
+            {
+                _pressedKeys.Remove(vk);
+                _session.SendKey(vk, scan, true, ext);
+            }
+        };
+        Controls.Add(_canvas);
+        _canvas.BringToFront();
+    }
+
+    private void HookSessionEvents()
+    {
+        _session.FrameReceived += frame =>
+        {
+            if (IsDisposed) return;
+            _canvas.ApplyVideoFrame(frame);
+            _session.SendFrameAck(frame.FrameId);
+            Interlocked.Increment(ref _framesThisSecond);
+        };
+
+        _session.CursorPositionReceived += (nx, ny, vis, byCustomer) =>
+        {
+            if (IsDisposed) return;
+            BeginInvoke(() => _canvas.UpdateRemoteCursor(nx, ny, vis, byCustomer));
+        };
+
+        _session.ClipboardTextReceived += text =>
+        {
+            if (IsDisposed) return;
+            BeginInvoke(() =>
+            {
+                _suppressClipUntilUtc = DateTime.UtcNow.AddMilliseconds(500);
+                _lastLocalText = text;
+                _clipboardFromRemote = true;
+                RetryClipboard(() => System.Windows.Forms.Clipboard.SetText(text));
+            });
+        };
+
+        _session.ClipboardFilesAnnounced += (batchId, totalBytes, files) =>
+        {
+            if (IsDisposed) return;
+            BeginInvoke(() =>
+            {
+                if (totalBytes <= AutoDownloadMaxBytes)
+                {
+                    _session.RequestClipboardFiles(batchId, totalBytes);
+                }
+                else
+                {
+                    _pendingPromptBatchId = batchId;
+                    _pendingPromptTotalBytes = totalBytes;
+                    _lblPromptText.Text = $"Uzak panoda {files.Count} dosya ({totalBytes / (1024.0 * 1024):F1} MB) kopyalandı.";
+                    _pnlPromptBanner.Visible = true;
+                }
+            });
+        };
+
+        _session.ClipboardFilesDownloaded += (_, localPaths) =>
+        {
+            if (IsDisposed) return;
+            BeginInvoke(() =>
+            {
+                _suppressClipUntilUtc = DateTime.UtcNow.AddMilliseconds(800);
+                _clipboardFromRemote = true;
+                var col = new StringCollection();
+                col.AddRange(localPaths);
+                RetryClipboard(() => System.Windows.Forms.Clipboard.SetFileDropList(col));
+                _pnlTransferBar.Visible = false;
+            });
+        };
+
+        _session.TransferProgress += (_, done, total, name) =>
+        {
+            if (IsDisposed) return;
+            BeginInvoke(() =>
+            {
+                int pct = total > 0 ? (int)Math.Clamp((done * 100) / total, 0, 100) : 100;
+                _pnlTransferBar.Visible = pct < 100;
+                _transferProgress.Value = pct;
+                _lblTransferText.Text = $"Dosya aktarımı ({pct}%): {name}";
+            });
+        };
+
+        _session.SessionEnded += reason =>
+        {
+            if (IsDisposed) return;
+            BeginInvoke(() =>
+            {
+                _closingBySessionEnd = true;
+                MessageBox.Show(this, $"Oturum sonlandı: {reason}", "AtoRemoteSupport", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                Close();
+            });
+        };
+    }
+
+    private void SendVideoSettings()
+    {
+        byte mon = (byte)Math.Max(0, _cmbMonitor.SelectedIndex);
+        QualityPreset preset = _cmbQuality.SelectedIndex switch
+        {
+            1 => QualityPreset.HighClarity,
+            2 => QualityPreset.LowBandwidth,
+            _ => QualityPreset.Balanced
+        };
+        byte maxFps = preset switch
+        {
+            QualityPreset.HighClarity => (byte)60,
+            QualityPreset.LowBandwidth => (byte)25,
+            _ => (byte)45
+        };
+        _session.SendVideoSettings(mon, preset, maxFps);
+    }
+
+    private void Canvas_MouseMove(object? sender, MouseEventArgs e)
+    {
+        _canvas.SetLocalMousePoint(e.Location);
+        if ((DateTime.UtcNow - _lastMouseMoveUtc).TotalMilliseconds < 10) return;
+        _lastMouseMoveUtc = DateTime.UtcNow;
+        if (_canvas.TryMapPointToNormalized(e.Location, out float nx, out float ny))
+            _session.SendMouse(MouseActionKind.Move, nx, ny);
+    }
+
+    private void Canvas_MouseDown(object? sender, MouseEventArgs e)
+    {
+        _canvas.Focus();
+        if (!_canvas.TryMapPointToNormalized(e.Location, out float nx, out float ny)) return;
+        var kind = e.Button switch
+        {
+            MouseButtons.Left => MouseActionKind.LeftDown,
+            MouseButtons.Right => MouseActionKind.RightDown,
+            MouseButtons.Middle => MouseActionKind.MiddleDown,
+            MouseButtons.XButton1 => MouseActionKind.XButton1Down,
+            MouseButtons.XButton2 => MouseActionKind.XButton2Down,
+            _ => MouseActionKind.Move
+        };
+        _session.SendMouse(kind, nx, ny);
+    }
+
+    private void Canvas_MouseUp(object? sender, MouseEventArgs e)
+    {
+        if (!_canvas.TryMapPointToNormalized(e.Location, out float nx, out float ny)) return;
+        var kind = e.Button switch
+        {
+            MouseButtons.Left => MouseActionKind.LeftUp,
+            MouseButtons.Right => MouseActionKind.RightUp,
+            MouseButtons.Middle => MouseActionKind.MiddleUp,
+            MouseButtons.XButton1 => MouseActionKind.XButton1Up,
+            MouseButtons.XButton2 => MouseActionKind.XButton2Up,
+            _ => MouseActionKind.Move
+        };
+        _session.SendMouse(kind, nx, ny);
+    }
+
+    private void Canvas_MouseWheel(object? sender, MouseEventArgs e)
+    {
+        if (_canvas.TryMapPointToNormalized(e.Location, out float nx, out float ny))
+            _session.SendMouse(MouseActionKind.Wheel, nx, ny, (short)e.Delta);
+    }
+
+    private void Canvas_DragEnter(object? sender, DragEventArgs e)
+    {
+        if (e.Data?.GetDataPresent(DataFormats.FileDrop) == true)
+            e.Effect = DragDropEffects.Copy;
+    }
+
+    private void Canvas_DragDrop(object? sender, DragEventArgs e)
+    {
+        if (e.Data?.GetData(DataFormats.FileDrop) is string[] files && files.Length > 0)
+        {
+            _session.UploadPaths(files, triggerPaste: true);
+        }
+    }
+
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        if (keyData == Keys.F11)
+        {
+            ToggleFullscreen();
+            return true;
+        }
+
+        if (_canvas.Focused && (msg.Msg == WM_KEYDOWN || msg.Msg == WM_SYSKEYDOWN))
+        {
+            if (keyData == (Keys.Control | Keys.V) && TryInterceptLocalFilePaste())
+            {
+                ReleaseAllRemoteKeys();
+                return true;
+            }
+
+            ForwardRawKeyMessage(msg, isKeyUp: false);
+            return true;
+        }
+        return base.ProcessCmdKey(ref msg, keyData);
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == WM_CLIPBOARDUPDATE)
+        {
+            OnLocalClipboardUpdated();
+        }
+        else if (_canvas.Focused && (m.Msg == WM_KEYUP || m.Msg == WM_SYSKEYUP))
+        {
+            ForwardRawKeyMessage(m, isKeyUp: true);
+        }
+        base.WndProc(ref m);
+    }
+
+    private void ForwardRawKeyMessage(Message m, bool isKeyUp)
+    {
+        ushort vk = (ushort)((long)m.WParam & 0xFFFF);
+        long lp = (long)m.LParam;
+        ushort scan = (ushort)((lp >> 16) & 0xFF);
+        bool ext = (lp & (1L << 24)) != 0;
+        if (isKeyUp) _pressedKeys.Remove(vk);
+        else _pressedKeys.Add(vk);
+        _session.SendKey(vk, scan, isKeyUp, ext);
+    }
+
+    private void ReleaseAllRemoteKeys()
+    {
+        _pressedKeys.Clear();
+        _session.SendSpecialAction(SpecialActionKind.ReleaseAllKeys);
+    }
+
+    private bool TryInterceptLocalFilePaste()
+    {
+        if (_clipboardFromRemote) return false;
+        try
+        {
+            if (System.Windows.Forms.Clipboard.ContainsFileDropList())
+            {
+                var list = System.Windows.Forms.Clipboard.GetFileDropList();
+                if (list.Count > 0)
+                {
+                    var arr = new string[list.Count];
+                    list.CopyTo(arr, 0);
+                    _session.UploadPaths(arr, triggerPaste: true);
+                    return true;
+                }
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    private void OnLocalClipboardUpdated()
+    {
+        if (DateTime.UtcNow < _suppressClipUntilUtc) return;
+        _clipboardFromRemote = false;
+
+        try
+        {
+            if (System.Windows.Forms.Clipboard.ContainsText())
+            {
+                string txt = System.Windows.Forms.Clipboard.GetText();
+                if (!string.IsNullOrEmpty(txt) && txt != _lastLocalText)
+                {
+                    _lastLocalText = txt;
+                    _session.SendClipboardText(txt);
+                }
+            }
+        }
+        catch { }
+    }
+
+    private void ToggleFullscreen()
+    {
+        if (!_isFullscreen)
+        {
+            _prevWindowState = WindowState;
+            _prevBorderStyle = FormBorderStyle;
+            FormBorderStyle = FormBorderStyle.None;
+            WindowState = FormWindowState.Maximized;
+            _isFullscreen = true;
+        }
+        else
+        {
+            FormBorderStyle = _prevBorderStyle;
+            WindowState = _prevWindowState;
+            _isFullscreen = false;
+        }
+    }
+
+    private void UpdateStats()
+    {
+        int fps = Interlocked.Exchange(ref _framesThisSecond, 0);
+        long bytesNow = _session.BytesReceived;
+        long delta = Math.Max(0, bytesNow - _lastBytesReceived);
+        _lastBytesReceived = bytesNow;
+        string res = _canvas.FrameWidth > 0 ? $"{_canvas.FrameWidth}x{_canvas.FrameHeight} | " : "";
+        _lblStats.Text = $"{res}{fps} FPS | {delta / 1024.0:F0} KB/s";
+    }
+
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        Application.RemoveMessageFilter(_keyUpFilter);
+        _statsTimer.Stop();
+        if (!_closingBySessionEnd)
+        {
+            ReleaseAllRemoteKeys();
+            _session.EndSession();
+        }
+        _session.Dispose();
+        base.OnFormClosing(e);
+    }
+
+    private sealed class KeyUpMessageFilter(RemoteViewerForm owner) : IMessageFilter
+    {
+        public bool PreFilterMessage(ref Message m)
+        {
+            if ((m.Msg == WM_KEYUP || m.Msg == WM_SYSKEYUP) && !owner._canvas.Focused && owner._pressedKeys.Count > 0)
+            {
+                ushort vk = (ushort)((long)m.WParam & 0xFFFF);
+                if (owner._pressedKeys.Contains(vk))
+                    owner.ForwardRawKeyMessage(m, isKeyUp: true);
+            }
+            return false;
+        }
+    }
+
+    private static Button MakeToolBtn(string text, int x, int w, Action onClick, Color? back = null)
+    {
+        var b = new Button { Text = text, Location = new Point(x, 6), Size = new Size(w, 28) };
+        StyleToolbarBtn(b, back ?? Color.FromArgb(52, 62, 80));
+        b.Click += (_, _) => onClick();
+        return b;
+    }
+
+    private static void StyleToolbarBtn(Button btn, Color back)
+    {
+        btn.FlatStyle = FlatStyle.Flat;
+        btn.BackColor = back;
+        btn.ForeColor = Color.White;
+        btn.Cursor = Cursors.Hand;
+        btn.FlatAppearance.BorderSize = 0;
+    }
+
+    private static void RetryClipboard(Action action)
+    {
+        for (int i = 0; i < 6; i++)
+        {
+            try { action(); return; }
+            catch (ExternalException) { Thread.Sleep(25); }
+            catch { return; }
+        }
+    }
+
+    [DllImport("user32.dll", SetLastError = true)] private static extern bool AddClipboardFormatListener(IntPtr hwnd);
+    [DllImport("user32.dll", SetLastError = true)] private static extern bool RemoveClipboardFormatListener(IntPtr hwnd);
+}

@@ -1,0 +1,30 @@
+# Build & publish outputs
+bin/
+obj/
+publish/
+*.pdb
+*.nupkg
+
+# IDE & OS
+.vs/
+.vscode/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# Runtime configs & secrets (never commit)
+relay-config.json
+server.json
+client.json
+tech.json
+.env
+.env.*
+*.pfx
+*.snk
+*.pem
+*secret*
+*token*
