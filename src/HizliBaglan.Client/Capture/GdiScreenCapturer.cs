@@ -1,5 +1,6 @@
 using System.Drawing;
 using System.Runtime.InteropServices;
+using HizliBaglan.Client.SystemIntegration;
 using HizliBaglan.Core.Protocol;
 
 namespace HizliBaglan.Client.Capture;
@@ -40,6 +41,9 @@ public sealed class GdiScreenCapturer : IScreenCapturer
 
     public CaptureResult Capture(int monitorIndex, ref byte[] bgraBuffer, int timeoutMs)
     {
+        if (DesktopHelper.SyncThreadToInputDesktop())
+            ReleaseGdiResources();
+
         Rectangle bounds = GetMonitorBounds(monitorIndex);
         int w = bounds.Width;
         int h = bounds.Height;

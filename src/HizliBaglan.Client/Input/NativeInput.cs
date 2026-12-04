@@ -1,5 +1,6 @@
 using System.Drawing;
 using System.Runtime.InteropServices;
+using HizliBaglan.Client.SystemIntegration;
 using HizliBaglan.Core.Protocol;
 
 namespace HizliBaglan.Client.Input;
@@ -8,6 +9,7 @@ public static class NativeInput
 {
     public static void HandleMouseEvent(Rectangle monitorBounds, MouseActionKind kind, float normX, float normY, short wheelDelta)
     {
+        DesktopHelper.SyncThreadToInputDesktop();
         int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
         int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
         int vw = Math.Max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
@@ -78,6 +80,7 @@ public static class NativeInput
 
     public static void HandleKeyEvent(ushort vk, ushort scanCode, bool isKeyUp, bool isExtended)
     {
+        DesktopHelper.SyncThreadToInputDesktop();
         uint flags = 0;
         if (isKeyUp) flags |= KEYEVENTF_KEYUP;
         if (isExtended) flags |= KEYEVENTF_EXTENDEDKEY;
@@ -100,6 +103,7 @@ public static class NativeInput
 
     public static void HandleSpecialAction(SpecialActionKind action)
     {
+        DesktopHelper.SyncThreadToInputDesktop();
         switch (action)
         {
             case SpecialActionKind.AltTab:
@@ -121,6 +125,7 @@ public static class NativeInput
 
     public static bool TryGetCursorPositionPixels(out int x, out int y)
     {
+        DesktopHelper.SyncThreadToInputDesktop();
         if (GetCursorPos(out POINT pt))
         {
             x = pt.X;
@@ -134,6 +139,7 @@ public static class NativeInput
 
     public static bool GetCursorPositionNormalized(Rectangle monitorBounds, out float normX, out float normY, out bool inside)
     {
+        DesktopHelper.SyncThreadToInputDesktop();
         normX = 0f;
         normY = 0f;
         inside = false;

@@ -45,7 +45,7 @@ public sealed class TechnicianMainForm : Form
         _config = TechConfig.Load();
 
         Text = "AtoRemoteSupport — Teknisyen Paneli";
-        ClientSize = new Size(1060, 670);
+        ClientSize = new Size(1080, 670);
         MinimumSize = new Size(920, 580);
         StartPosition = FormStartPosition.CenterScreen;
         BackColor = Color.FromArgb(22, 25, 32);
@@ -64,52 +64,87 @@ public sealed class TechnicianMainForm : Form
         var topBar = new Panel
         {
             Dock = DockStyle.Top,
+            Width = ClientSize.Width,
             Height = 136,
             BackColor = Color.FromArgb(30, 35, 44),
-            Padding = new Padding(14, 10, 14, 10)
+            Padding = new Padding(14, 6, 14, 10)
         };
+
+        var row1Grid = new TableLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            Height = 30,
+            RowCount = 1,
+            ColumnCount = 7,
+            BackColor = Color.Transparent,
+            Margin = Padding.Empty,
+            Padding = Padding.Empty
+        };
+        row1Grid.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+        row1Grid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        row1Grid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        row1Grid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        row1Grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+        row1Grid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        row1Grid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        row1Grid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
 
         _chkEmbedded.Text = $"Dahili Relay Sunucusu (Port {_config.EmbeddedPort})";
         _chkEmbedded.Checked = _config.UseEmbeddedRelay;
         _chkEmbedded.ForeColor = Color.White;
-        _chkEmbedded.Location = new Point(14, 10);
         _chkEmbedded.AutoSize = true;
+        _chkEmbedded.Margin = new Padding(0, 5, 8, 0);
         _chkEmbedded.CheckedChanged += (_, _) =>
         {
             _config.UseEmbeddedRelay = _chkEmbedded.Checked;
             _config.Save();
             SwitchRelayMode();
         };
-        topBar.Controls.Add(_chkEmbedded);
+        row1Grid.Controls.Add(_chkEmbedded, 0, 0);
 
-        _btnToggleRelay = MakeButton("Relay Durdur", new Point(265, 6), new Size(110, 28), Color.FromArgb(52, 62, 80));
+        _btnToggleRelay = MakeButton("Relay Durdur", Point.Empty, new Size(102, 28), Color.FromArgb(52, 62, 80));
+        _btnToggleRelay.Margin = new Padding(0, 0, 6, 0);
         _btnToggleRelay.Click += (_, _) => ToggleEmbeddedRelay();
-        topBar.Controls.Add(_btnToggleRelay);
+        row1Grid.Controls.Add(_btnToggleRelay, 1, 0);
 
-        _btnTunnel = MakeButton("Cloudflare Tüneli Aç", new Point(384, 6), new Size(165, 28), Color.FromArgb(205, 110, 30));
+        _btnTunnel = MakeButton("Cloudflare Tüneli Aç", Point.Empty, new Size(152, 28), Color.FromArgb(205, 110, 30));
+        _btnTunnel.Margin = new Padding(0, 0, 8, 0);
         _btnTunnel.Click += (_, _) => ToggleTunnel();
-        topBar.Controls.Add(_btnTunnel);
+        row1Grid.Controls.Add(_btnTunnel, 2, 0);
 
         _txtPublicUrl.BackColor = Color.FromArgb(20, 23, 29);
         _txtPublicUrl.ForeColor = Color.FromArgb(110, 215, 255);
         _txtPublicUrl.BorderStyle = BorderStyle.FixedSingle;
         _txtPublicUrl.PlaceholderText = "wss://remote.atocam.com/ws";
         _txtPublicUrl.Text = _config.FixedPublicWssUrl;
-        _txtPublicUrl.Location = new Point(558, 7);
-        _txtPublicUrl.Size = new Size(275, 26);
-        topBar.Controls.Add(_txtPublicUrl);
+        _txtPublicUrl.Dock = DockStyle.Fill;
+        _txtPublicUrl.Margin = new Padding(0, 2, 6, 2);
+        row1Grid.Controls.Add(_txtPublicUrl, 3, 0);
 
-        var btnCopyWss = MakeButton("Kopyala", new Point(840, 6), new Size(72, 28), Color.FromArgb(52, 62, 80));
+        var btnCopyWss = MakeButton("Kopyala", Point.Empty, new Size(66, 28), Color.FromArgb(52, 62, 80));
+        btnCopyWss.Margin = new Padding(0, 0, 6, 0);
         btnCopyWss.Click += (_, _) =>
         {
             string url = !string.IsNullOrWhiteSpace(_txtPublicUrl.Text) ? _txtPublicUrl.Text.Trim() : GetEffectiveServerUrlForCustomer();
             try { System.Windows.Forms.Clipboard.SetText(url); } catch { }
         };
-        topBar.Controls.Add(btnCopyWss);
+        row1Grid.Controls.Add(btnCopyWss, 4, 0);
 
-        var btnExportServerJson = MakeButton("server.json Kaydet", new Point(918, 6), new Size(130, 28), Color.FromArgb(46, 115, 220));
+        var btnExportServerJson = MakeButton("server.json Kaydet", Point.Empty, new Size(126, 28), Color.FromArgb(46, 115, 220));
+        btnExportServerJson.Margin = new Padding(0, 0, 6, 0);
         btnExportServerJson.Click += (_, _) => ExportCustomerServerJson();
-        topBar.Controls.Add(btnExportServerJson);
+        row1Grid.Controls.Add(btnExportServerJson, 5, 0);
+
+        var btnCustomerPackage = MakeButton("Müşteri Paketi", Point.Empty, new Size(114, 28), Color.FromArgb(24, 145, 130));
+        btnCustomerPackage.Margin = Padding.Empty;
+        btnCustomerPackage.Click += (_, _) =>
+        {
+            using var dlg = new CustomerPackageDialog(_config, GetEffectiveClientServerUrl(), _txtUpdateManifestUrl.Text.Trim());
+            dlg.ShowDialog(this);
+        };
+        row1Grid.Controls.Add(btnCustomerPackage, 6, 0);
+
+        topBar.Controls.Add(row1Grid);
 
         // Second row: Cloudflare Named Tunnel Token + Save
         topBar.Controls.Add(new Label { Text = "Cloudflare Tünel Token:", ForeColor = Color.FromArgb(165, 175, 195), Location = new Point(14, 45), AutoSize = true });
@@ -498,6 +533,18 @@ public sealed class TechnicianMainForm : Form
         {
             MessageBox.Show(this, err, "Cloudflare Tüneli", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
+    }
+
+    private string GetEffectiveClientServerUrl()
+    {
+        string publicUrl = _txtPublicUrl.Text.Trim();
+        if (publicUrl.StartsWith("ws://", StringComparison.OrdinalIgnoreCase) ||
+            publicUrl.StartsWith("wss://", StringComparison.OrdinalIgnoreCase))
+        {
+            return publicUrl;
+        }
+
+        return _config.ExternalServerUrl;
     }
 
     private string GetEffectiveServerUrlForCustomer()

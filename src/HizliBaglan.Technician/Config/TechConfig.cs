@@ -50,6 +50,7 @@ public sealed class TechConfig
     public string FixedPublicWssUrl { get; set; } = "wss://remote.atocam.app/ws";
     public string UpdateManifestUrl { get; set; } = string.Empty;
     public string UpdatesDirectory { get; set; } = string.Empty;
+    public string ClientTemplateExePath { get; set; } = string.Empty;
     public List<SavedHostEntry> SavedHosts { get; set; } = [];
 
     private static string ConfigDir => Path.Combine(

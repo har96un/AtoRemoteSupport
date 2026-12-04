@@ -1,6 +1,7 @@
 using System.Drawing;
 using HizliBaglan.Client.Clipboard;
 using HizliBaglan.Client.Config;
+using HizliBaglan.Client.Service;
 using HizliBaglan.Client.Services;
 using HizliBaglan.Core.Security;
 using HizliBaglan.Core.Updates;
@@ -13,6 +14,10 @@ public sealed class ClientMainForm : Form
     private readonly ClipboardMonitor _clipboard;
     private readonly HostAgent _agent;
     private readonly NotifyIcon _trayIcon;
+    private readonly bool _startMinimized;
+    private readonly bool _isSystemAgent;
+    private readonly bool _isInstalledMode;
+    private bool _initialHideDone;
 
     private readonly Label _lblStatusDot = new();
     private readonly Label _lblStatusText = new();
@@ -33,14 +38,20 @@ public sealed class ClientMainForm : Form
     private bool _startupUpdateChecked;
     private bool _allowClose;
 
-    public ClientMainForm()
+    public ClientMainForm() : this(false, false) { }
+
+    public ClientMainForm(bool startMinimized, bool isSystemAgent, bool? forceInstalledUiForTest = null)
     {
-        _config = ClientConfig.Load();
+        _startMinimized = startMinimized;
+        _isSystemAgent = isSystemAgent;
+        _isInstalledMode = forceInstalledUiForTest ?? (isSystemAgent || ClientInstaller.IsInstalled());
+
+        _config = ClientConfig.Load(useMachineScope: isSystemAgent);
         _clipboard = new ClipboardMonitor(this);
         _agent = new HostAgent(_config, _clipboard);
 
         Text = "AtoRemoteSupport — Uzak Destek";
-        ClientSize = new Size(440, 520);
+        ClientSize = new Size(440, 565);
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
@@ -48,9 +59,15 @@ public sealed class ClientMainForm : Form
         ForeColor = Color.FromArgb(240, 243, 248);
         Font = new Font("Segoe UI", 9.5f);
 
+        if (_startMinimized)
+        {
+            Opacity = 0;
+            ShowInTaskbar = false;
+        }
+
         _trayIcon = new NotifyIcon
         {
-            Text = "AtoRemoteSupport",
+            Text = _isSystemAgent ? "AtoRemoteSupport (Servis)" : "AtoRemoteSupport",
             Icon = SystemIcons.Application,
             Visible = true
         };
@@ -248,18 +265,49 @@ public sealed class ClientMainForm : Form
         _lblCallStatus.Size = new Size(w - 28, 18);
         cardCall.Controls.Add(_lblCallStatus);
 
+        // Install Status Card / Bar
+        y += 222;
+        var cardInstall = CreateCard(pad, y, w, 44);
+        Controls.Add(cardInstall);
+
+        if (_isInstalledMode)
+        {
+            var lblInstalled = new Label
+            {
+                Text = "✓ Kurulu Mod (Servis + UAC Aktif)",
+                ForeColor = Color.FromArgb(85, 220, 145),
+                Font = new Font("Segoe UI", 9f, FontStyle.Bold),
+                Location = new Point(12, 13),
+                Size = new Size(w - 106, 20),
+                AutoEllipsis = true
+            };
+            cardInstall.Controls.Add(lblInstalled);
+
+            var btnUninstall = MakeButton("Kaldır", new Point(w - 90, 7), new Size(80, 30), Color.FromArgb(175, 45, 55));
+            btnUninstall.Font = new Font("Segoe UI", 9f, FontStyle.Bold);
+            btnUninstall.Click += (_, _) => PromptAndUninstall();
+            cardInstall.Controls.Add(btnUninstall);
+        }
+        else
+        {
+            var btnInstall = MakeButton("Bu Bilgisayara Kur (Servis + UAC)", new Point(8, 6), new Size(w - 16, 32), Color.FromArgb(46, 115, 220));
+            btnInstall.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold);
+            btnInstall.Click += (_, _) => PromptAndInstall();
+            cardInstall.Controls.Add(btnInstall);
+        }
+
         // Compact Footer: Version + Check Updates
         var lblVersion = new Label
         {
             Text = $"v{GetCurrentVersionString()}",
             ForeColor = Color.FromArgb(135, 150, 175),
             Font = new Font("Segoe UI", 8.5f),
-            Location = new Point(pad, 478),
+            Location = new Point(pad, 530),
             AutoSize = true
         };
         Controls.Add(lblVersion);
 
-        var btnCheckUpdate = MakeButton("Güncelleme Denetle", new Point(pad + w - 150, 472), new Size(150, 30), Color.FromArgb(52, 62, 80));
+        var btnCheckUpdate = MakeButton("Güncelleme Denetle", new Point(pad + w - 150, 524), new Size(150, 30), Color.FromArgb(52, 62, 80));
         btnCheckUpdate.Click += (_, _) => OpenUpdateDialog();
         Controls.Add(btnCheckUpdate);
     }
@@ -348,6 +396,13 @@ public sealed class ClientMainForm : Form
     protected override void OnShown(EventArgs e)
     {
         base.OnShown(e);
+        if (_startMinimized && !_initialHideDone)
+        {
+            _initialHideDone = true;
+            Hide();
+            Opacity = 1;
+            ShowInTaskbar = true;
+        }
         if (!_startupUpdateChecked)
         {
             _startupUpdateChecked = true;
@@ -517,9 +572,65 @@ public sealed class ClientMainForm : Form
 
     private void RestoreWindow()
     {
+        Opacity = 1;
+        ShowInTaskbar = true;
         Show();
         WindowState = FormWindowState.Normal;
         Activate();
+    }
+
+    private void PromptAndInstall()
+    {
+        var answer = MessageBox.Show(
+            this,
+            "AtoRemoteSupport bu bilgisayara Windows Servisi olarak kurulacak.\n\nBu sayede teknisyen yönetici (UAC) pencerelerini ve kilit ekranını da kontrol edebilir.\n\nKuruluma devam etmek istiyor musunuz?",
+            "AtoRemoteSupport — Kurulum Onayı",
+            MessageBoxButtons.YesNo,
+            MessageBoxIcon.Question);
+
+        if (answer != DialogResult.Yes)
+            return;
+
+        string sourceExe = Environment.ProcessPath ?? string.Empty;
+        string userConfig = ClientConfig.ActiveConfigPath(useMachineScope: false);
+        string args = $"--install --source \"{sourceExe}\" --source-config \"{userConfig}\"";
+
+        if (ClientInstaller.RelaunchElevated(args))
+        {
+            ExitApp();
+        }
+        else
+        {
+            MessageBox.Show(
+                this,
+                "Yönetici izni alınamadığı için kurulum başlatılamadı.",
+                "AtoRemoteSupport — Kurulum",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+        }
+    }
+
+    private void PromptAndUninstall()
+    {
+        var answer = MessageBox.Show(
+            this,
+            "AtoRemoteSupport servisi ve kurulumu bu bilgisayardan kaldırılsın mı?",
+            "AtoRemoteSupport — Kaldırma Onayı",
+            MessageBoxButtons.YesNo,
+            MessageBoxIcon.Warning);
+
+        if (answer != DialogResult.Yes)
+            return;
+
+        if (!ClientInstaller.RelaunchElevated("--uninstall"))
+        {
+            MessageBox.Show(
+                this,
+                "Yönetici izni alınamadığı için kaldırma işlemi başlatılamadı.",
+                "AtoRemoteSupport — Kaldırma",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+        }
     }
 
     private async void ExitApp()
