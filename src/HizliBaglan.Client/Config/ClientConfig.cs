@@ -6,6 +6,7 @@ namespace HizliBaglan.Client.Config;
 public sealed class BundledServerConfig
 {
     public string ServerUrl { get; set; } = string.Empty;
+    public string? UpdateManifestUrl { get; set; }
 }
 
 public sealed class ClientConfig
@@ -17,6 +18,7 @@ public sealed class ClientConfig
     public bool UseFixedPassword { get; set; }
     public string FixedPassword { get; set; } = string.Empty;
     public string CustomerName { get; set; } = Environment.UserName;
+    public string UpdateManifestUrl { get; set; } = string.Empty;
 
     private static string ConfigDir => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -66,9 +68,16 @@ public sealed class ClientConfig
             try
             {
                 var bundled = JsonSerializer.Deserialize<BundledServerConfig>(File.ReadAllText(bundledPath));
-                if (bundled is not null && !string.IsNullOrWhiteSpace(bundled.ServerUrl))
+                if (bundled is not null)
                 {
-                    cfg.ServerUrl = bundled.ServerUrl.Trim();
+                    if (!string.IsNullOrWhiteSpace(bundled.ServerUrl))
+                    {
+                        cfg.ServerUrl = bundled.ServerUrl.Trim();
+                    }
+                    if (!string.IsNullOrWhiteSpace(bundled.UpdateManifestUrl))
+                    {
+                        cfg.UpdateManifestUrl = bundled.UpdateManifestUrl.Trim();
+                    }
                 }
             }
             catch { }

@@ -99,4 +99,50 @@ public sealed class CryptoAndProtocolTests
         var relDec = PacketCodec.ReadSpecialAction(relPkt.AsSpan(PacketCodec.HeaderSize));
         Assert.Equal(SpecialActionKind.ReleaseAllKeys, relDec.Action);
     }
+
+    [Fact]
+    public void PacketCodec_RoundTrips_ChatMessage_WithTurkishUtf8AndClamping()
+    {
+        const uint sessionId = 777;
+        const string sender = "Teknisyen Harun Şimşek";
+        const string turkishText = "Merhaba! Türkçe karakter testi: ğüşıöçĞÜŞİÖÇ — bağlantı hazır.";
+        const long sentUnixMs = 1764825600123L;
+
+        byte[] pkt = PacketCodec.BuildChatMessage(sessionId, sender, turkishText, sentUnixMs);
+        Assert.Equal((byte)PacketType.ChatMessage, pkt[0]);
+
+        Assert.True(PacketCodec.TryReadSessionId(PacketType.ChatMessage, pkt.AsSpan(PacketCodec.HeaderSize), out uint parsedSessionId));
+        Assert.Equal(sessionId, parsedSessionId);
+
+        var decoded = PacketCodec.ReadChatMessage(pkt.AsSpan(PacketCodec.HeaderSize));
+        Assert.Equal(sessionId, decoded.SessionId);
+        Assert.Equal(sender, decoded.SenderName);
+        Assert.Equal(turkishText, decoded.Text);
+        Assert.Equal(sentUnixMs, decoded.SentUnixMs);
+
+        // Exceeding MaxChatTextLength clamps cleanly even across a surrogate pair boundary.
+        string prefix = new('a', PacketCodec.MaxChatTextLength - 1);
+        string longText = prefix + "😀" + "tail";
+        byte[] clampedPkt = PacketCodec.BuildChatMessage(sessionId, sender, longText, sentUnixMs);
+        var clampedDecoded = PacketCodec.ReadChatMessage(clampedPkt.AsSpan(PacketCodec.HeaderSize));
+        Assert.Equal(PacketCodec.MaxChatTextLength - 1, clampedDecoded.Text.Length);
+        Assert.Equal(prefix, clampedDecoded.Text);
+    }
+
+    [Fact]
+    public void PacketCodec_RoundTrips_ScreenNudge_AndReadsSessionId()
+    {
+        const uint sessionId = 888;
+        const string sender = "Teknisyen Çağrı";
+
+        byte[] pkt = PacketCodec.BuildScreenNudge(sessionId, sender);
+        Assert.Equal((byte)PacketType.ScreenNudge, pkt[0]);
+
+        Assert.True(PacketCodec.TryReadSessionId(PacketType.ScreenNudge, pkt.AsSpan(PacketCodec.HeaderSize), out uint parsedSessionId));
+        Assert.Equal(sessionId, parsedSessionId);
+
+        var decoded = PacketCodec.ReadScreenNudge(pkt.AsSpan(PacketCodec.HeaderSize));
+        Assert.Equal(sessionId, decoded.SessionId);
+        Assert.Equal(sender, decoded.SenderName);
+    }
 }

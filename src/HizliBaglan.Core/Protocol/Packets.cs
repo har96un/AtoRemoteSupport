@@ -232,6 +232,7 @@ public ref struct BinaryPacketReader
 public static class PacketCodec
 {
     public const int HeaderSize = 5;
+    public const int MaxChatTextLength = 4000;
 
     public static bool TryReadSessionId(PacketType type, ReadOnlySpan<byte> payload, out uint sessionId)
     {
@@ -258,7 +259,9 @@ public static class PacketCodec
             PacketType.FileTransferCancel or
             PacketType.DirListRequest or
             PacketType.DirListResponse or
-            PacketType.DirectDownloadRequest;
+            PacketType.DirectDownloadRequest or
+            PacketType.ChatMessage or
+            PacketType.ScreenNudge;
 
         if (isSessionScoped && payload.Length >= 4)
         {
@@ -887,5 +890,55 @@ public static class PacketCodec
     {
         var r = new BinaryPacketReader(payload);
         return (r.ReadUInt32(), r.ReadUInt32(), r.ReadString());
+    }
+
+    public static byte[] BuildChatMessage(uint sessionId, string senderName, string text, long sentUnixMs)
+    {
+        string safeSender = senderName ?? string.Empty;
+        string clampedText = ClampChatText(text);
+        var w = new BinaryPacketWriter(64 + Encoding.UTF8.GetByteCount(safeSender) + Encoding.UTF8.GetByteCount(clampedText));
+        w.WriteUInt32(sessionId);
+        w.WriteString(safeSender);
+        w.WriteString(clampedText);
+        w.WriteInt64(sentUnixMs);
+        return w.Build(PacketType.ChatMessage);
+    }
+
+    public static (uint SessionId, string SenderName, string Text, long SentUnixMs) ReadChatMessage(ReadOnlySpan<byte> payload)
+    {
+        var r = new BinaryPacketReader(payload);
+        uint sessionId = r.ReadUInt32();
+        string senderName = r.ReadString();
+        string text = ClampChatText(r.ReadString());
+        long sentUnixMs = r.ReadInt64();
+        return (sessionId, senderName, text, sentUnixMs);
+    }
+
+    public static byte[] BuildScreenNudge(uint sessionId, string senderName)
+    {
+        string safeSender = senderName ?? string.Empty;
+        var w = new BinaryPacketWriter(32 + Encoding.UTF8.GetByteCount(safeSender));
+        w.WriteUInt32(sessionId);
+        w.WriteString(safeSender);
+        return w.Build(PacketType.ScreenNudge);
+    }
+
+    public static (uint SessionId, string SenderName) ReadScreenNudge(ReadOnlySpan<byte> payload)
+    {
+        var r = new BinaryPacketReader(payload);
+        return (r.ReadUInt32(), r.ReadString());
+    }
+
+    private static string ClampChatText(string? text)
+    {
+        if (string.IsNullOrEmpty(text))
+            return string.Empty;
+        if (text.Length <= MaxChatTextLength)
+            return text;
+
+        int len = MaxChatTextLength;
+        if (char.IsHighSurrogate(text[len - 1]))
+            len--;
+        return text[..len];
     }
 }

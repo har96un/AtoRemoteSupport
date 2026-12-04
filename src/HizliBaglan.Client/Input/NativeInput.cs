@@ -119,6 +119,19 @@ public static class NativeInput
 
     public static void SendCtrlV() => SendCombo(0x11 /*VK_CONTROL*/, 0x56 /*V*/);
 
+    public static bool TryGetCursorPositionPixels(out int x, out int y)
+    {
+        if (GetCursorPos(out POINT pt))
+        {
+            x = pt.X;
+            y = pt.Y;
+            return true;
+        }
+        x = 0;
+        y = 0;
+        return false;
+    }
+
     public static bool GetCursorPositionNormalized(Rectangle monitorBounds, out float normX, out float normY, out bool inside)
     {
         normX = 0f;

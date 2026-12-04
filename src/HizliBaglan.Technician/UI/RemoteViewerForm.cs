@@ -21,6 +21,9 @@ public sealed class RemoteViewerForm : Form
     private readonly ComboBox _cmbMonitor = new();
     private readonly ComboBox _cmbQuality = new();
     private readonly Button _btnScale = new();
+    private readonly Button _btnViewOnly = new();
+    private readonly Button _btnChat = new();
+    private readonly Button _btnNudge = new();
     private readonly Label _lblStats = new();
     private readonly Panel _pnlPromptBanner = new();
     private readonly Label _lblPromptText = new();
@@ -29,9 +32,16 @@ public sealed class RemoteViewerForm : Form
     private readonly ProgressBar _transferProgress = new();
     private readonly Label _lblTransferText = new();
     private readonly System.Windows.Forms.Timer _statsTimer = new() { Interval = 1000 };
+    private readonly System.Windows.Forms.Timer _nudgeCooldownTimer = new() { Interval = 1000 };
     private readonly HashSet<ushort> _pressedKeys = [];
     private readonly KeyUpMessageFilter _keyUpFilter;
 
+    private ChatForm? _chatForm;
+    private int _unreadChatCount;
+    private int _nudgeCooldownRemaining;
+    private bool _viewOnlyMode;
+    private bool _adjustingToolbarHeight;
+    private Point _lastSentMouseClientPt = new(-1, -1);
     private uint _pendingPromptBatchId;
     private long _pendingPromptTotalBytes;
     private bool _clipboardFromRemote;
@@ -50,7 +60,8 @@ public sealed class RemoteViewerForm : Form
         _session = session;
         _keyUpFilter = new KeyUpMessageFilter(this);
         Text = $"AtoRemoteSupport — {session.HostMachineName} ({AuthCrypto.FormatDeviceId(session.DeviceId)})";
-        Size = new Size(1220, 760);
+        Size = new Size(1360, 780);
+        MinimumSize = new Size(1080, 620);
         StartPosition = FormStartPosition.CenterScreen;
         BackColor = Color.FromArgb(18, 21, 27);
         ForeColor = Color.White;
@@ -64,10 +75,16 @@ public sealed class RemoteViewerForm : Form
         Application.AddMessageFilter(_keyUpFilter);
         HandleCreated += (_, _) => AddClipboardFormatListener(Handle);
         HandleDestroyed += (_, _) => RemoveClipboardFormatListener(Handle);
-        Deactivate += (_, _) => ReleaseAllRemoteKeys();
+        Deactivate += (_, _) =>
+        {
+            _lastSentMouseClientPt = new Point(-1, -1);
+            ReleaseAllRemoteKeys();
+        };
         _canvas.LostFocus += (_, _) => ReleaseAllRemoteKeys();
+        _canvas.MouseLeave += (_, _) => _lastSentMouseClientPt = new Point(-1, -1);
         _statsTimer.Tick += (_, _) => UpdateStats();
         _statsTimer.Start();
+        _nudgeCooldownTimer.Tick += (_, _) => OnNudgeCooldownTick();
     }
 
     private void BuildUi()
@@ -80,86 +97,157 @@ public sealed class RemoteViewerForm : Form
             Padding = new Padding(8, 6, 8, 6)
         };
 
-        int x = 8;
+        var rightPanel = new Panel
+        {
+            Dock = DockStyle.Right,
+            Width = 290,
+            BackColor = Color.Transparent,
+            Margin = Padding.Empty,
+            Padding = Padding.Empty
+        };
+
+        var btnClose = new Button
+        {
+            Text = "Bağlantıyı Kes",
+            Size = new Size(108, 28),
+            Location = new Point(182, 1),
+            Anchor = AnchorStyles.Top | AnchorStyles.Right
+        };
+        StyleToolbarBtn(btnClose, Color.FromArgb(180, 45, 55));
+        btnClose.Click += (_, _) => Close();
+        rightPanel.Controls.Add(btnClose);
+
+        _lblStats.Location = new Point(0, 1);
+        _lblStats.Size = new Size(176, 28);
+        _lblStats.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+        _lblStats.TextAlign = ContentAlignment.MiddleRight;
+        _lblStats.ForeColor = Color.FromArgb(165, 215, 255);
+        _lblStats.Text = "0 FPS | 0 KB/s";
+        rightPanel.Controls.Add(_lblStats);
+
+        toolbar.Controls.Add(rightPanel);
+
+        var flowLeft = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            WrapContents = true,
+            AutoScroll = false,
+            BackColor = Color.Transparent,
+            Margin = Padding.Empty,
+            Padding = Padding.Empty
+        };
+
+        void AdjustToolbarHeight()
+        {
+            if (_adjustingToolbarHeight || IsDisposed)
+                return;
+
+            int maxBottom = 0;
+            foreach (Control c in flowLeft.Controls)
+            {
+                int b = c.Bottom + c.Margin.Bottom;
+                if (b > maxBottom)
+                    maxBottom = b;
+            }
+
+            int targetHeight = Math.Max(42, maxBottom + toolbar.Padding.Vertical);
+            if (toolbar.Height != targetHeight)
+            {
+                _adjustingToolbarHeight = true;
+                try { toolbar.Height = targetHeight; }
+                finally { _adjustingToolbarHeight = false; }
+            }
+        }
+
+        flowLeft.Layout += (_, _) => AdjustToolbarHeight();
+        toolbar.SizeChanged += (_, _) => AdjustToolbarHeight();
+        Shown += (_, _) => AdjustToolbarHeight();
+
         _cmbMonitor.DropDownStyle = ComboBoxStyle.DropDownList;
         _cmbMonitor.BackColor = Color.FromArgb(44, 50, 62);
         _cmbMonitor.ForeColor = Color.White;
-        _cmbMonitor.Location = new Point(x, 7);
-        _cmbMonitor.Width = 175;
+        _cmbMonitor.Width = 118;
+        _cmbMonitor.Margin = new Padding(0, 2, 4, 2);
         foreach (var m in _session.Monitors) _cmbMonitor.Items.Add(m.Name);
         if (_cmbMonitor.Items.Count == 0) _cmbMonitor.Items.Add("Ana Ekran");
         _cmbMonitor.SelectedIndex = 0;
         _cmbMonitor.SelectedIndexChanged += (_, _) => SendVideoSettings();
-        toolbar.Controls.Add(_cmbMonitor);
-        x += 183;
+        flowLeft.Controls.Add(_cmbMonitor);
 
         _cmbQuality.DropDownStyle = ComboBoxStyle.DropDownList;
         _cmbQuality.BackColor = Color.FromArgb(44, 50, 62);
         _cmbQuality.ForeColor = Color.White;
-        _cmbQuality.Location = new Point(x, 7);
-        _cmbQuality.Width = 120;
+        _cmbQuality.Width = 102;
+        _cmbQuality.Margin = new Padding(0, 2, 4, 2);
         _cmbQuality.Items.AddRange(["Dengeli", "Yüksek Netlik", "Düşük Veri"]);
         _cmbQuality.SelectedIndex = 0;
         _cmbQuality.SelectedIndexChanged += (_, _) => SendVideoSettings();
-        toolbar.Controls.Add(_cmbQuality);
-        x += 128;
+        flowLeft.Controls.Add(_cmbQuality);
 
         _btnScale.Text = "Sığdır";
-        _btnScale.Location = new Point(x, 6);
-        _btnScale.Size = new Size(70, 28);
+        _btnScale.Size = new Size(52, 28);
+        _btnScale.Margin = new Padding(0, 1, 4, 2);
         StyleToolbarBtn(_btnScale, Color.FromArgb(52, 62, 80));
         _btnScale.Click += (_, _) =>
         {
             _canvas.FitToScreen = !_canvas.FitToScreen;
             _btnScale.Text = _canvas.FitToScreen ? "Sığdır" : "1:1";
         };
-        toolbar.Controls.Add(_btnScale);
-        x += 76;
+        flowLeft.Controls.Add(_btnScale);
 
-        var btnAltTab = MakeToolBtn("Alt+Tab", x, 70, () => _session.SendSpecialAction(SpecialActionKind.AltTab));
-        toolbar.Controls.Add(btnAltTab);
-        x += 76;
+        var btnAltTab = MakeToolBtn("Alt+Tab", 58, () =>
+        {
+            if (_viewOnlyMode) return;
+            _session.SendSpecialAction(SpecialActionKind.AltTab);
+        });
+        flowLeft.Controls.Add(btnAltTab);
 
-        var btnTaskMgr = MakeToolBtn("Görev Yön.", x, 86, () => _session.SendSpecialAction(SpecialActionKind.TaskManager));
-        toolbar.Controls.Add(btnTaskMgr);
-        x += 92;
+        var btnTaskMgr = MakeToolBtn("Görev Yön.", 76, () =>
+        {
+            if (_viewOnlyMode) return;
+            _session.SendSpecialAction(SpecialActionKind.TaskManager);
+        });
+        flowLeft.Controls.Add(btnTaskMgr);
 
-        var btnFiles = MakeToolBtn("Dosya Yöneticisi", x, 115, () =>
+        var btnFiles = MakeToolBtn("Dosya Yöneticisi", 106, () =>
         {
             using var fm = new FileManagerForm(_session);
             fm.ShowDialog(this);
         }, Color.FromArgb(46, 115, 220));
-        toolbar.Controls.Add(btnFiles);
-        x += 121;
+        flowLeft.Controls.Add(btnFiles);
 
-        var btnRefresh = MakeToolBtn("Yenile", x, 64, () => _session.SendSpecialAction(SpecialActionKind.RefreshKeyFrame));
-        toolbar.Controls.Add(btnRefresh);
-        x += 70;
+        var btnRefresh = MakeToolBtn("Yenile", 52, () => _session.SendSpecialAction(SpecialActionKind.RefreshKeyFrame));
+        flowLeft.Controls.Add(btnRefresh);
 
-        var btnFullscreen = MakeToolBtn("Tam Ekran", x, 84, ToggleFullscreen);
-        toolbar.Controls.Add(btnFullscreen);
-        x += 90;
+        var btnFullscreen = MakeToolBtn("Tam Ekran", 72, ToggleFullscreen);
+        flowLeft.Controls.Add(btnFullscreen);
 
-        var btnResetKeys = MakeToolBtn("Klavye Sıfırla", x, 95, ReleaseAllRemoteKeys);
-        toolbar.Controls.Add(btnResetKeys);
+        var btnResetKeys = MakeToolBtn("Klavye Sıfırla", 86, ReleaseAllRemoteKeys);
+        flowLeft.Controls.Add(btnResetKeys);
 
-        var btnClose = new Button
-        {
-            Text = "Bağlantıyı Kes",
-            Dock = DockStyle.Right,
-            Width = 112
-        };
-        StyleToolbarBtn(btnClose, Color.FromArgb(180, 45, 55));
-        btnClose.Click += (_, _) => Close();
-        toolbar.Controls.Add(btnClose);
+        _btnViewOnly.Text = "Sadece İzle";
+        _btnViewOnly.Size = new Size(112, 28);
+        _btnViewOnly.Margin = new Padding(0, 1, 4, 2);
+        StyleToolbarBtn(_btnViewOnly, Color.FromArgb(52, 62, 80));
+        _btnViewOnly.Click += (_, _) => ToggleViewOnlyMode();
+        flowLeft.Controls.Add(_btnViewOnly);
 
-        _lblStats.Dock = DockStyle.Right;
-        _lblStats.Width = 220;
-        _lblStats.TextAlign = ContentAlignment.MiddleRight;
-        _lblStats.ForeColor = Color.FromArgb(165, 215, 255);
-        _lblStats.Text = "0 FPS | 0 KB/s";
-        _lblStats.Padding = new Padding(0, 0, 10, 0);
-        toolbar.Controls.Add(_lblStats);
+        _btnChat.Text = "Sohbet";
+        _btnChat.Size = new Size(80, 28);
+        _btnChat.Margin = new Padding(0, 1, 4, 2);
+        StyleToolbarBtn(_btnChat, Color.FromArgb(52, 62, 80));
+        _btnChat.Click += (_, _) => OpenOrFocusChat();
+        flowLeft.Controls.Add(_btnChat);
+
+        _btnNudge.Text = "⚡ Titret";
+        _btnNudge.Size = new Size(72, 28);
+        _btnNudge.Margin = new Padding(0, 1, 0, 2);
+        StyleToolbarBtn(_btnNudge, Color.FromArgb(145, 75, 195));
+        _btnNudge.Click += (_, _) => SendNudgeWithCooldown();
+        flowLeft.Controls.Add(_btnNudge);
+
+        toolbar.Controls.Add(flowLeft);
+        flowLeft.BringToFront();
 
         Controls.Add(toolbar);
 
@@ -211,6 +299,7 @@ public sealed class RemoteViewerForm : Form
         _canvas.DragDrop += Canvas_DragDrop;
         _canvas.RawKeyEvent += (vk, scan, isUp, ext) =>
         {
+            if (_viewOnlyMode) return;
             if (isUp)
             {
                 _pressedKeys.Remove(vk);
@@ -294,6 +383,22 @@ public sealed class RemoteViewerForm : Form
             });
         };
 
+        _session.ChatMessageReceived += (sender, text, ts) =>
+        {
+            if (IsDisposed) return;
+            BeginInvoke(() =>
+            {
+                EnsureChatForm();
+                string displaySender = string.IsNullOrWhiteSpace(sender) ? _session.HostMachineName : sender;
+                _chatForm!.AppendMessage(displaySender, text, isSelf: false, ts);
+                if (!_chatForm.Visible || !_chatForm.ContainsFocus)
+                {
+                    _unreadChatCount++;
+                    UpdateChatButton();
+                }
+            });
+        };
+
         _session.SessionEnded += reason =>
         {
             if (IsDisposed) return;
@@ -327,15 +432,22 @@ public sealed class RemoteViewerForm : Form
     private void Canvas_MouseMove(object? sender, MouseEventArgs e)
     {
         _canvas.SetLocalMousePoint(e.Location);
+        if (_viewOnlyMode) return;
+        if (Form.ActiveForm != this && e.Button == MouseButtons.None) return;
+        if (e.Location == _lastSentMouseClientPt) return;
         if ((DateTime.UtcNow - _lastMouseMoveUtc).TotalMilliseconds < 10) return;
-        _lastMouseMoveUtc = DateTime.UtcNow;
         if (_canvas.TryMapPointToNormalized(e.Location, out float nx, out float ny))
+        {
+            _lastMouseMoveUtc = DateTime.UtcNow;
+            _lastSentMouseClientPt = e.Location;
             _session.SendMouse(MouseActionKind.Move, nx, ny);
+        }
     }
 
     private void Canvas_MouseDown(object? sender, MouseEventArgs e)
     {
         _canvas.Focus();
+        if (_viewOnlyMode) return;
         if (!_canvas.TryMapPointToNormalized(e.Location, out float nx, out float ny)) return;
         var kind = e.Button switch
         {
@@ -351,6 +463,7 @@ public sealed class RemoteViewerForm : Form
 
     private void Canvas_MouseUp(object? sender, MouseEventArgs e)
     {
+        if (_viewOnlyMode) return;
         if (!_canvas.TryMapPointToNormalized(e.Location, out float nx, out float ny)) return;
         var kind = e.Button switch
         {
@@ -366,18 +479,21 @@ public sealed class RemoteViewerForm : Form
 
     private void Canvas_MouseWheel(object? sender, MouseEventArgs e)
     {
+        if (_viewOnlyMode) return;
         if (_canvas.TryMapPointToNormalized(e.Location, out float nx, out float ny))
             _session.SendMouse(MouseActionKind.Wheel, nx, ny, (short)e.Delta);
     }
 
     private void Canvas_DragEnter(object? sender, DragEventArgs e)
     {
+        if (_viewOnlyMode) return;
         if (e.Data?.GetDataPresent(DataFormats.FileDrop) == true)
             e.Effect = DragDropEffects.Copy;
     }
 
     private void Canvas_DragDrop(object? sender, DragEventArgs e)
     {
+        if (_viewOnlyMode) return;
         if (e.Data?.GetData(DataFormats.FileDrop) is string[] files && files.Length > 0)
         {
             _session.UploadPaths(files, triggerPaste: true);
@@ -392,7 +508,7 @@ public sealed class RemoteViewerForm : Form
             return true;
         }
 
-        if (_canvas.Focused && (msg.Msg == WM_KEYDOWN || msg.Msg == WM_SYSKEYDOWN))
+        if (!_viewOnlyMode && _canvas.Focused && (msg.Msg == WM_KEYDOWN || msg.Msg == WM_SYSKEYDOWN))
         {
             if (keyData == (Keys.Control | Keys.V) && TryInterceptLocalFilePaste())
             {
@@ -412,7 +528,7 @@ public sealed class RemoteViewerForm : Form
         {
             OnLocalClipboardUpdated();
         }
-        else if (_canvas.Focused && (m.Msg == WM_KEYUP || m.Msg == WM_SYSKEYUP))
+        else if (!_viewOnlyMode && _canvas.Focused && (m.Msg == WM_KEYUP || m.Msg == WM_SYSKEYUP))
         {
             ForwardRawKeyMessage(m, isKeyUp: true);
         }
@@ -421,6 +537,7 @@ public sealed class RemoteViewerForm : Form
 
     private void ForwardRawKeyMessage(Message m, bool isKeyUp)
     {
+        if (_viewOnlyMode) return;
         ushort vk = (ushort)((long)m.WParam & 0xFFFF);
         long lp = (long)m.LParam;
         ushort scan = (ushort)((lp >> 16) & 0xFF);
@@ -434,6 +551,126 @@ public sealed class RemoteViewerForm : Form
     {
         _pressedKeys.Clear();
         _session.SendSpecialAction(SpecialActionKind.ReleaseAllKeys);
+    }
+
+    private void ToggleViewOnlyMode()
+    {
+        _viewOnlyMode = !_viewOnlyMode;
+        if (_viewOnlyMode)
+        {
+            ReleaseAllRemoteKeys();
+            _lastSentMouseClientPt = new Point(-1, -1);
+            _btnViewOnly.Text = "Sadece İzle: AÇIK";
+            _btnViewOnly.BackColor = Color.FromArgb(205, 130, 20);
+            _canvas.Cursor = Cursors.Default;
+        }
+        else
+        {
+            _btnViewOnly.Text = "Sadece İzle";
+            _btnViewOnly.BackColor = Color.FromArgb(52, 62, 80);
+            _canvas.Cursor = Cursors.Default;
+        }
+    }
+
+    private void EnsureChatForm()
+    {
+        if (_chatForm is { IsDisposed: false })
+            return;
+
+        _chatForm = new ChatForm(_session.HostMachineName, _session.DeviceId);
+        _chatForm.MessageSubmitted += text =>
+        {
+            _session.SendChatMessage(text);
+            _chatForm?.AppendMessage(_session.TechnicianName, text, isSelf: true);
+        };
+        _chatForm.NudgeRequested += SendNudgeWithCooldown;
+        _chatForm.Activated += (_, _) => ResetChatUnread();
+        _chatForm.VisibleChanged += (_, _) =>
+        {
+            if (_chatForm?.Visible == true)
+                ResetChatUnread();
+        };
+        _chatForm.SetNudgeCooldownRemaining(_nudgeCooldownRemaining);
+    }
+
+    private void OpenOrFocusChat()
+    {
+        EnsureChatForm();
+        if (!_chatForm!.Visible)
+            _chatForm.Show(this);
+        if (_chatForm.WindowState == FormWindowState.Minimized)
+            _chatForm.WindowState = FormWindowState.Normal;
+        _chatForm.Activate();
+        ResetChatUnread();
+    }
+
+    private void ResetChatUnread()
+    {
+        if (_unreadChatCount == 0) return;
+        _unreadChatCount = 0;
+        UpdateChatButton();
+    }
+
+    private void UpdateChatButton()
+    {
+        if (_unreadChatCount > 0)
+        {
+            _btnChat.Text = $"Sohbet ({_unreadChatCount})";
+            _btnChat.BackColor = Color.FromArgb(205, 130, 20);
+        }
+        else
+        {
+            _btnChat.Text = "Sohbet";
+            _btnChat.BackColor = Color.FromArgb(52, 62, 80);
+        }
+    }
+
+    private void SendNudgeWithCooldown()
+    {
+        if (_nudgeCooldownRemaining > 0)
+            return;
+
+        _session.SendNudge();
+        EnsureChatForm();
+        _chatForm!.AppendSystemMessage("⚡ Titretme gönderildi.");
+
+        _nudgeCooldownRemaining = 5;
+        UpdateNudgeButtons();
+        _nudgeCooldownTimer.Stop();
+        _nudgeCooldownTimer.Start();
+    }
+
+    private void OnNudgeCooldownTick()
+    {
+        if (_nudgeCooldownRemaining > 0)
+            _nudgeCooldownRemaining--;
+
+        if (_nudgeCooldownRemaining <= 0)
+        {
+            _nudgeCooldownRemaining = 0;
+            _nudgeCooldownTimer.Stop();
+        }
+
+        UpdateNudgeButtons();
+    }
+
+    private void UpdateNudgeButtons()
+    {
+        if (_nudgeCooldownRemaining > 0)
+        {
+            _btnNudge.Enabled = false;
+            _btnNudge.Text = $"⚡ {_nudgeCooldownRemaining}s";
+            _btnNudge.BackColor = Color.FromArgb(85, 65, 110);
+        }
+        else
+        {
+            _btnNudge.Enabled = true;
+            _btnNudge.Text = "⚡ Titret";
+            _btnNudge.BackColor = Color.FromArgb(145, 75, 195);
+        }
+
+        if (_chatForm is { IsDisposed: false })
+            _chatForm.SetNudgeCooldownRemaining(_nudgeCooldownRemaining);
     }
 
     private bool TryInterceptLocalFilePaste()
@@ -509,6 +746,16 @@ public sealed class RemoteViewerForm : Form
     {
         Application.RemoveMessageFilter(_keyUpFilter);
         _statsTimer.Stop();
+        _statsTimer.Dispose();
+        _nudgeCooldownTimer.Stop();
+        _nudgeCooldownTimer.Dispose();
+        if (_chatForm is not null && !_chatForm.IsDisposed)
+        {
+            _chatForm.AllowRealClose = true;
+            _chatForm.Close();
+            _chatForm.Dispose();
+            _chatForm = null;
+        }
         if (!_closingBySessionEnd)
         {
             ReleaseAllRemoteKeys();
@@ -522,7 +769,7 @@ public sealed class RemoteViewerForm : Form
     {
         public bool PreFilterMessage(ref Message m)
         {
-            if ((m.Msg == WM_KEYUP || m.Msg == WM_SYSKEYUP) && !owner._canvas.Focused && owner._pressedKeys.Count > 0)
+            if (!owner._viewOnlyMode && (m.Msg == WM_KEYUP || m.Msg == WM_SYSKEYUP) && !owner._canvas.Focused && owner._pressedKeys.Count > 0)
             {
                 ushort vk = (ushort)((long)m.WParam & 0xFFFF);
                 if (owner._pressedKeys.Contains(vk))
@@ -532,9 +779,9 @@ public sealed class RemoteViewerForm : Form
         }
     }
 
-    private static Button MakeToolBtn(string text, int x, int w, Action onClick, Color? back = null)
+    private static Button MakeToolBtn(string text, int w, Action onClick, Color? back = null)
     {
-        var b = new Button { Text = text, Location = new Point(x, 6), Size = new Size(w, 28) };
+        var b = new Button { Text = text, Size = new Size(w, 28), Margin = new Padding(0, 1, 4, 2) };
         StyleToolbarBtn(b, back ?? Color.FromArgb(52, 62, 80));
         b.Click += (_, _) => onClick();
         return b;

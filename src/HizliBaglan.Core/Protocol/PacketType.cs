@@ -45,7 +45,11 @@ public enum PacketType : byte
     FileTransferCancel = 0x47,
     DirListRequest = 0x48,
     DirListResponse = 0x49,
-    DirectDownloadRequest = 0x4A
+    DirectDownloadRequest = 0x4A,
+
+    // Chat & Nudge (0x50 - 0x5F)
+    ChatMessage = 0x50,
+    ScreenNudge = 0x51
 }
 
 public enum ConnectMode : byte

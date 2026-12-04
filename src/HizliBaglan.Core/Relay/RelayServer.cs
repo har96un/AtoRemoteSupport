@@ -54,6 +54,7 @@ public sealed class RelayServer : IAsyncDisposable
     private readonly ConcurrentDictionary<uint, SessionPair> _sessions = new();
 
     public int ListeningPort { get; private set; }
+    public string? UpdatesDirectory { get; set; }
     public bool IsRunning => _listener is not null && _cts is { IsCancellationRequested: false };
     public int ActiveHostCount => _hosts.Count;
     public int ActiveTechCount => _technicians.Count;
@@ -120,7 +121,11 @@ public sealed class RelayServer : IAsyncDisposable
             }
 
             string[] reqParts = lines[0].Split(' ');
+            string method = reqParts.Length >= 1 ? reqParts[0] : "GET";
             string path = reqParts.Length >= 2 ? reqParts[1] : "/";
+            int queryIndex = path.IndexOf('?');
+            if (queryIndex >= 0)
+                path = path[..queryIndex];
 
             string? wsKey = null;
             bool isUpgrade = false;
@@ -137,18 +142,17 @@ public sealed class RelayServer : IAsyncDisposable
                     isUpgrade = true;
             }
 
-            if (path.StartsWith("/health", StringComparison.OrdinalIgnoreCase) || !isUpgrade || string.IsNullOrEmpty(wsKey))
+            if (!isUpgrade || string.IsNullOrEmpty(wsKey))
             {
+                if (method.Equals("GET", StringComparison.OrdinalIgnoreCase) &&
+                    await TryHandleUpdateHttpGetAsync(stream, path, ct).ConfigureAwait(false))
+                {
+                    client.Dispose();
+                    return;
+                }
+
                 byte[] body = Encoding.UTF8.GetBytes("{\"status\":\"ok\",\"service\":\"AtoRemoteSupport.Relay\"}");
-                string httpResp =
-                    "HTTP/1.1 200 OK\r\n" +
-                    "Content-Type: application/json\r\n" +
-                    $"Content-Length: {body.Length}\r\n" +
-                    "Connection: close\r\n\r\n";
-                byte[] hdr = Encoding.ASCII.GetBytes(httpResp);
-                await stream.WriteAsync(hdr, ct).ConfigureAwait(false);
-                await stream.WriteAsync(body, ct).ConfigureAwait(false);
-                await stream.FlushAsync(ct).ConfigureAwait(false);
+                await SendHttpBytesAsync(stream, 200, "OK", "application/json", body, ct).ConfigureAwait(false);
                 client.Dispose();
                 return;
             }
@@ -396,9 +400,140 @@ public sealed class RelayServer : IAsyncDisposable
         if (!session.IsAuthenticated && type is not (PacketType.AuthChallenge or PacketType.AuthResponse))
             return Task.CompletedTask;
 
+        if (type == PacketType.ScreenNudge && !isFromTech)
+            return Task.CompletedTask;
+
         var priority = WebSocketChannel.GetDefaultPriority(type);
         target.Channel.Enqueue(rawFrame.ToArray(), priority);
         return Task.CompletedTask;
+    }
+
+    private async Task<bool> TryHandleUpdateHttpGetAsync(NetworkStream stream, string path, CancellationToken ct)
+    {
+        if (path.Equals("/update/manifest.json", StringComparison.OrdinalIgnoreCase))
+        {
+            if (string.IsNullOrWhiteSpace(UpdatesDirectory))
+            {
+                await SendHttpTextAsync(stream, 404, "Not Found", "Not Found", ct).ConfigureAwait(false);
+                return true;
+            }
+
+            string manifestPath = Path.Combine(Path.GetFullPath(UpdatesDirectory), "manifest.json");
+            if (!File.Exists(manifestPath))
+            {
+                await SendHttpTextAsync(stream, 404, "Not Found", "Not Found", ct).ConfigureAwait(false);
+                return true;
+            }
+
+            byte[] manifestBytes = await File.ReadAllBytesAsync(manifestPath, ct).ConfigureAwait(false);
+            await SendHttpBytesAsync(stream, 200, "OK", "application/json", manifestBytes, ct).ConfigureAwait(false);
+            return true;
+        }
+
+        const string filesPrefix = "/update/files/";
+        if (path.StartsWith(filesPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            string rawSegment = path[filesPrefix.Length..];
+            if (!TryValidateSingleFileName(rawSegment, out string fileName))
+            {
+                await SendHttpTextAsync(stream, 400, "Bad Request", "Bad Request", ct).ConfigureAwait(false);
+                return true;
+            }
+
+            if (string.IsNullOrWhiteSpace(UpdatesDirectory))
+            {
+                await SendHttpTextAsync(stream, 404, "Not Found", "Not Found", ct).ConfigureAwait(false);
+                return true;
+            }
+
+            string baseDir = Path.GetFullPath(UpdatesDirectory);
+            string basePrefix = baseDir.EndsWith(Path.DirectorySeparatorChar)
+                ? baseDir
+                : baseDir + Path.DirectorySeparatorChar;
+            string fullPath = Path.GetFullPath(Path.Combine(basePrefix, fileName));
+            StringComparison cmp = OperatingSystem.IsWindows()
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+
+            if (!fullPath.StartsWith(basePrefix, cmp))
+            {
+                await SendHttpTextAsync(stream, 400, "Bad Request", "Bad Request", ct).ConfigureAwait(false);
+                return true;
+            }
+
+            if (!File.Exists(fullPath))
+            {
+                await SendHttpTextAsync(stream, 404, "Not Found", "Not Found", ct).ConfigureAwait(false);
+                return true;
+            }
+
+            await using var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, useAsync: true);
+            string header =
+                "HTTP/1.1 200 OK\r\n" +
+                "Content-Type: application/octet-stream\r\n" +
+                $"Content-Length: {fs.Length}\r\n" +
+                "Connection: close\r\n\r\n";
+            await stream.WriteAsync(Encoding.ASCII.GetBytes(header), ct).ConfigureAwait(false);
+            await fs.CopyToAsync(stream, 65536, ct).ConfigureAwait(false);
+            await stream.FlushAsync(ct).ConfigureAwait(false);
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool TryValidateSingleFileName(string rawSegment, out string fileName)
+    {
+        fileName = string.Empty;
+        if (string.IsNullOrWhiteSpace(rawSegment) ||
+            rawSegment.Contains('/') ||
+            rawSegment.Contains('\\') ||
+            rawSegment.Contains("..", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        string decoded;
+        try
+        {
+            decoded = Uri.UnescapeDataString(rawSegment);
+        }
+        catch (UriFormatException)
+        {
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(decoded) ||
+            decoded is "." or ".." ||
+            decoded.Contains('/') ||
+            decoded.Contains('\\') ||
+            decoded.Contains("..", StringComparison.Ordinal) ||
+            decoded.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+        {
+            return false;
+        }
+
+        fileName = decoded;
+        return true;
+    }
+
+    private static async Task SendHttpTextAsync(NetworkStream stream, int statusCode, string reason, string bodyText, CancellationToken ct)
+    {
+        byte[] body = Encoding.UTF8.GetBytes(bodyText);
+        await SendHttpBytesAsync(stream, statusCode, reason, "text/plain; charset=utf-8", body, ct).ConfigureAwait(false);
+    }
+
+    private static async Task SendHttpBytesAsync(NetworkStream stream, int statusCode, string reason, string contentType, byte[] body, CancellationToken ct)
+    {
+        string header =
+            $"HTTP/1.1 {statusCode} {reason}\r\n" +
+            $"Content-Type: {contentType}\r\n" +
+            $"Content-Length: {body.Length}\r\n" +
+            "Connection: close\r\n\r\n";
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(header), ct).ConfigureAwait(false);
+        if (body.Length > 0)
+            await stream.WriteAsync(body, ct).ConfigureAwait(false);
+        await stream.FlushAsync(ct).ConfigureAwait(false);
     }
 
     private List<ServiceCallEntry> GetActiveServiceCalls()

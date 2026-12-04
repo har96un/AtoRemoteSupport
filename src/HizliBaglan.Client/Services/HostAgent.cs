@@ -4,6 +4,7 @@ using HizliBaglan.Client.Clipboard;
 using HizliBaglan.Client.Config;
 using HizliBaglan.Client.Input;
 using HizliBaglan.Client.Transfer;
+using HizliBaglan.Core.Input;
 using HizliBaglan.Core.Protocol;
 using HizliBaglan.Core.Security;
 using HizliBaglan.Core.Transport;
@@ -36,6 +37,8 @@ public sealed class HostAgent : IAsyncDisposable
         public uint LastAckedFrameId;
         public DateTime LastSentUtc = DateTime.UtcNow;
         public DateTime LastTechMouseUtc = DateTime.MinValue;
+        public DateTime LastNudgeUtc = DateTime.MinValue;
+        public MouseArbitrator MouseArbitrator { get; } = new();
         public HashSet<ushort> PressedKeys { get; } = [];
         public object KeysLock { get; } = new();
 
@@ -84,6 +87,8 @@ public sealed class HostAgent : IAsyncDisposable
     public event Action<string, bool>? RelayStatusChanged;
     public event Action<string?>? ActiveSessionChanged;
     public event Action<bool>? ServiceCallStatusChanged;
+    public event Action<string, string, long>? ChatMessageReceived;
+    public event Action<string>? NudgeReceived;
 
     public HostAgent(ClientConfig config, ClipboardMonitor clipboard)
     {
@@ -172,6 +177,26 @@ public sealed class HostAgent : IAsyncDisposable
             session.Dispose();
             ActiveSessionChanged?.Invoke(null);
         }
+    }
+
+    public void SendChatMessage(string text)
+    {
+        string trimmed = text?.Trim() ?? string.Empty;
+        if (string.IsNullOrEmpty(trimmed))
+            return;
+
+        var s = _activeSession;
+        var ch = _channel;
+        if (s is null || ch is null || !ch.IsConnected)
+            return;
+
+        string senderName = !string.IsNullOrWhiteSpace(_serviceCallCustomer)
+            ? _serviceCallCustomer
+            : Environment.MachineName;
+
+        ch.Enqueue(
+            PacketCodec.BuildChatMessage(s.SessionId, senderName, trimmed, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()),
+            SendPriority.High);
     }
 
     private async Task ConnectionLoopAsync()
@@ -339,8 +364,18 @@ public sealed class HostAgent : IAsyncDisposable
                 var s = _activeSession;
                 if (s is not null && s.SessionId == sid)
                 {
-                    s.LastTechMouseUtc = DateTime.UtcNow;
+                    if (!NativeInput.TryGetCursorPositionPixels(out int cx, out int cy))
+                    {
+                        cx = 0;
+                        cy = 0;
+                    }
+                    if (!s.MouseArbitrator.ShouldApplyRemoteMouse(kind, cx, cy))
+                        return Task.CompletedTask;
+
                     NativeInput.HandleMouseEvent(s.Capturer.GetMonitorBounds(s.MonitorIndex), kind, nx, ny, wheel);
+                    s.LastTechMouseUtc = DateTime.UtcNow;
+                    if (NativeInput.TryGetCursorPositionPixels(out int nxPx, out int nyPx))
+                        s.MouseArbitrator.RecordRemoteInjection(nxPx, nyPx);
                 }
                 return Task.CompletedTask;
             }
@@ -423,6 +458,28 @@ public sealed class HostAgent : IAsyncDisposable
                 var (sid, batchId, remotePath) = PacketCodec.ReadDirectDownloadRequest(payload.Span);
                 if (_activeSession?.SessionId == sid)
                     _activeSession.FileManager.HandleDirectDownloadRequest(batchId, remotePath);
+                return Task.CompletedTask;
+            }
+            case PacketType.ChatMessage:
+            {
+                var (sid, sender, text, ts) = PacketCodec.ReadChatMessage(payload.Span);
+                if (_activeSession?.SessionId == sid)
+                    ChatMessageReceived?.Invoke(sender, text, ts);
+                return Task.CompletedTask;
+            }
+            case PacketType.ScreenNudge:
+            {
+                var (sid, sender) = PacketCodec.ReadScreenNudge(payload.Span);
+                var s = _activeSession;
+                if (s is not null && s.SessionId == sid)
+                {
+                    DateTime now = DateTime.UtcNow;
+                    if ((now - s.LastNudgeUtc).TotalSeconds >= 4.5)
+                    {
+                        s.LastNudgeUtc = now;
+                        NudgeReceived?.Invoke(string.IsNullOrWhiteSpace(sender) ? s.TechName : sender);
+                    }
+                }
                 return Task.CompletedTask;
             }
         }
@@ -551,6 +608,9 @@ public sealed class HostAgent : IAsyncDisposable
         {
             while (!ct.IsCancellationRequested && ch.IsConnected)
             {
+                if (NativeInput.TryGetCursorPositionPixels(out int px, out int py))
+                    session.MouseArbitrator.ObserveCursor(px, py);
+
                 var bounds = session.Capturer.GetMonitorBounds(session.MonitorIndex);
                 if (NativeInput.GetCursorPositionNormalized(bounds, out float nx, out float ny, out bool inside))
                 {
@@ -560,7 +620,7 @@ public sealed class HostAgent : IAsyncDisposable
                         lastX = nx;
                         lastY = ny;
                         lastVisible = inside;
-                        bool byRemoteUser = (DateTime.UtcNow - session.LastTechMouseUtc).TotalMilliseconds > 220;
+                        bool byRemoteUser = session.MouseArbitrator.IsLocalPriorityActive || (DateTime.UtcNow - session.LastTechMouseUtc).TotalMilliseconds > 220;
                         ch.Enqueue(PacketCodec.BuildCursorPosition(session.SessionId, nx, ny, inside, byRemoteUser), SendPriority.High);
                     }
                 }

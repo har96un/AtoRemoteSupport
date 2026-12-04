@@ -37,6 +37,7 @@ public sealed class RemoteSession : IDisposable
     public uint SessionId { get; }
     public string DeviceId { get; }
     public string HostMachineName { get; }
+    public string TechnicianName { get; }
     public IReadOnlyList<MonitorInfo> Monitors { get; }
 
     public long BytesReceived => _channel.BytesReceived;
@@ -48,13 +49,21 @@ public sealed class RemoteSession : IDisposable
     public event Action<uint, string[]>? ClipboardFilesDownloaded;
     public event Action<uint, long, long, string>? TransferProgress;
     public event Action<string>? DirectDownloadCompleted;
+    public event Action<string, string, long>? ChatMessageReceived;
     public event Action<string>? SessionEnded;
 
-    public RemoteSession(uint sessionId, string deviceId, string hostMachineName, IReadOnlyList<MonitorInfo> monitors, WebSocketChannel channel)
+    public RemoteSession(
+        uint sessionId,
+        string deviceId,
+        string hostMachineName,
+        IReadOnlyList<MonitorInfo> monitors,
+        WebSocketChannel channel,
+        string technicianName = "Teknisyen")
     {
         SessionId = sessionId;
         DeviceId = deviceId;
         HostMachineName = hostMachineName;
+        TechnicianName = string.IsNullOrWhiteSpace(technicianName) ? "Teknisyen" : technicianName.Trim();
         Monitors = monitors;
         _channel = channel;
     }
@@ -76,6 +85,20 @@ public sealed class RemoteSession : IDisposable
 
     public void SendClipboardText(string text)
         => _channel.Enqueue(PacketCodec.BuildClipboardText(SessionId, text), SendPriority.High);
+
+    public void SendChatMessage(string text)
+    {
+        string trimmed = text?.Trim() ?? string.Empty;
+        if (string.IsNullOrEmpty(trimmed))
+            return;
+
+        _channel.Enqueue(
+            PacketCodec.BuildChatMessage(SessionId, TechnicianName, trimmed, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()),
+            SendPriority.High);
+    }
+
+    public void SendNudge()
+        => _channel.Enqueue(PacketCodec.BuildScreenNudge(SessionId, TechnicianName), SendPriority.High);
 
     public void RequestClipboardFiles(uint batchId, long totalBytes)
     {
@@ -289,6 +312,13 @@ public sealed class RemoteSession : IDisposable
                 var (_, reqId, curPath, ok, err, entries) = PacketCodec.ReadDirListResponse(payload);
                 if (_pendingDirLists.TryRemove(reqId, out var tcs))
                     tcs.TrySetResult((ok, curPath, err, entries));
+                break;
+            }
+            case PacketType.ChatMessage:
+            {
+                var (sid, sender, text, ts) = PacketCodec.ReadChatMessage(payload);
+                if (sid == SessionId)
+                    ChatMessageReceived?.Invoke(sender, text, ts);
                 break;
             }
             case PacketType.SessionEnd:
@@ -534,7 +564,8 @@ public sealed class TechnicianClient : IAsyncDisposable
 
                 if (accepted && _channel is not null)
                 {
-                    var session = new RemoteSession(sid, pending.DeviceId, hostMachine, monitors, _channel);
+                    string techName = string.IsNullOrWhiteSpace(_techName) ? "Teknisyen" : _techName.Trim();
+                    var session = new RemoteSession(sid, pending.DeviceId, hostMachine, monitors, _channel, techName);
                     _sessions[sid] = session;
                     pending.Tcs.TrySetResult((true, msg, session));
                 }

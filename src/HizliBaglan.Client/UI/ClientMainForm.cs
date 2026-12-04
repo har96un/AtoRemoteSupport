@@ -3,6 +3,7 @@ using HizliBaglan.Client.Clipboard;
 using HizliBaglan.Client.Config;
 using HizliBaglan.Client.Services;
 using HizliBaglan.Core.Security;
+using HizliBaglan.Core.Updates;
 
 namespace HizliBaglan.Client.UI;
 
@@ -25,6 +26,11 @@ public sealed class ClientMainForm : Form
     private readonly Label _lblCallStatus = new();
     private readonly Panel _pnlActiveSession = new();
     private readonly Label _lblSessionInfo = new();
+    private Button _btnChat = null!;
+    private ChatForm? _chatForm;
+    private int _unreadChatCount;
+    private string? _activeTechName;
+    private bool _startupUpdateChecked;
     private bool _allowClose;
 
     public ClientMainForm()
@@ -34,7 +40,7 @@ public sealed class ClientMainForm : Form
         _agent = new HostAgent(_config, _clipboard);
 
         Text = "AtoRemoteSupport — Uzak Destek";
-        ClientSize = new Size(440, 485);
+        ClientSize = new Size(440, 520);
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
@@ -102,14 +108,19 @@ public sealed class ClientMainForm : Form
         _lblSessionInfo.ForeColor = Color.White;
         _lblSessionInfo.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold);
         _lblSessionInfo.Location = new Point(10, 13);
-        _lblSessionInfo.Size = new Size(w - 130, 22);
+        _lblSessionInfo.Size = new Size(w - 226, 22);
+        _lblSessionInfo.AutoEllipsis = true;
         _pnlActiveSession.Controls.Add(_lblSessionInfo);
+
+        _btnChat = MakeButton("Sohbet", new Point(w - 210, 8), new Size(94, 30), Color.FromArgb(52, 62, 80));
+        _btnChat.Click += (_, _) => OpenOrFocusChat();
+        _pnlActiveSession.Controls.Add(_btnChat);
 
         var btnDisconnect = new Button
         {
             Text = "Bağlantıyı Kes",
-            Location = new Point(w - 115, 8),
-            Size = new Size(105, 30),
+            Location = new Point(w - 110, 8),
+            Size = new Size(102, 30),
             FlatStyle = FlatStyle.Flat,
             BackColor = Color.FromArgb(120, 20, 28),
             ForeColor = Color.White,
@@ -236,6 +247,21 @@ public sealed class ClientMainForm : Form
         _lblCallStatus.Location = new Point(14, 188);
         _lblCallStatus.Size = new Size(w - 28, 18);
         cardCall.Controls.Add(_lblCallStatus);
+
+        // Compact Footer: Version + Check Updates
+        var lblVersion = new Label
+        {
+            Text = $"v{GetCurrentVersionString()}",
+            ForeColor = Color.FromArgb(135, 150, 175),
+            Font = new Font("Segoe UI", 8.5f),
+            Location = new Point(pad, 478),
+            AutoSize = true
+        };
+        Controls.Add(lblVersion);
+
+        var btnCheckUpdate = MakeButton("Güncelleme Denetle", new Point(pad + w - 150, 472), new Size(150, 30), Color.FromArgb(52, 62, 80));
+        btnCheckUpdate.Click += (_, _) => OpenUpdateDialog();
+        Controls.Add(btnCheckUpdate);
     }
 
     private void WireEvents()
@@ -268,15 +294,202 @@ public sealed class ClientMainForm : Form
         {
             if (string.IsNullOrEmpty(techName))
             {
+                _activeTechName = null;
                 _pnlActiveSession.Visible = false;
+                CloseAndDisposeChatForm();
             }
             else
             {
+                _activeTechName = techName;
+                _unreadChatCount = 0;
+                UpdateChatBadge();
                 _lblSessionInfo.Text = $"Teknisyen Bağlı: {techName}";
                 _pnlActiveSession.Visible = true;
                 _pnlActiveSession.BringToFront();
             }
         });
+
+        _agent.ChatMessageReceived += (senderName, text, sentUnixMs) => BeginInvoke(() =>
+        {
+            if (IsDisposed || string.IsNullOrEmpty(_activeTechName))
+                return;
+
+            var chat = EnsureChatForm();
+            bool wasHidden = !chat.Visible;
+            bool isFocused = chat.Visible && chat.WindowState != FormWindowState.Minimized && Form.ActiveForm == chat;
+
+            chat.AppendMessage(senderName, text, isSelf: false, sentUnixMs);
+
+            if (wasHidden)
+            {
+                chat.Show();
+                chat.BringToFront();
+                chat.Activate();
+                ResetUnreadChat();
+            }
+            else if (!isFocused)
+            {
+                _unreadChatCount++;
+                UpdateChatBadge();
+            }
+        });
+
+        _agent.NudgeReceived += techName => BeginInvoke(() =>
+        {
+            if (IsDisposed || string.IsNullOrEmpty(_activeTechName))
+                return;
+
+            var chat = EnsureChatForm();
+            chat.TriggerNudge(techName);
+            ResetUnreadChat();
+        });
+    }
+
+    protected override void OnShown(EventArgs e)
+    {
+        base.OnShown(e);
+        if (!_startupUpdateChecked)
+        {
+            _startupUpdateChecked = true;
+            _ = CheckForUpdatesOnStartupAsync();
+        }
+    }
+
+    private async Task CheckForUpdatesOnStartupAsync()
+    {
+        if (string.IsNullOrWhiteSpace(_config.UpdateManifestUrl))
+            return;
+
+        try
+        {
+            using var svc = new UpdateService();
+            var result = await svc.CheckForUpdateAsync(
+                _config.UpdateManifestUrl.Trim(),
+                GetCurrentVersionString(),
+                isTechnician: false);
+
+            if (IsDisposed || !IsHandleCreated)
+                return;
+
+            if (result.IsUpdateAvailable && result.Artifact is not null)
+            {
+                BeginInvoke(() =>
+                {
+                    if (IsDisposed) return;
+
+                    string notesPart = string.IsNullOrWhiteSpace(result.Notes)
+                        ? string.Empty
+                        : $"\n\nYenilikler:\n{result.Notes}";
+
+                    string prompt = $"Yeni bir güncelleme mevcut: v{result.LatestVersion} (Mevcut: v{result.CurrentVersion}){notesPart}\n\nŞimdi güncellemek ister misiniz?";
+                    var answer = MessageBox.Show(
+                        this,
+                        prompt,
+                        "AtoRemoteSupport — Güncelleme Mevcut",
+                        MessageBoxButtons.YesNo,
+                        MessageBoxIcon.Information);
+
+                    if (answer == DialogResult.Yes)
+                    {
+                        using var dlg = new UpdateDialog(
+                            _config,
+                            GetCurrentVersionString(),
+                            ExitApp,
+                            result,
+                            autoStartUpdate: true);
+                        dlg.ShowDialog(this);
+                    }
+                });
+            }
+        }
+        catch { }
+    }
+
+    private ChatForm EnsureChatForm()
+    {
+        if (_chatForm is null || _chatForm.IsDisposed)
+        {
+            _chatForm = new ChatForm(_activeTechName ?? "Teknisyen");
+            _chatForm.MessageSubmitted += text =>
+            {
+                _agent.SendChatMessage(text);
+                _chatForm?.AppendMessage("Siz", text, isSelf: true);
+            };
+            _chatForm.Activated += (_, _) => ResetUnreadChat();
+            _chatForm.VisibleChanged += (_, _) =>
+            {
+                if (_chatForm is { Visible: true } && _chatForm.WindowState != FormWindowState.Minimized)
+                    ResetUnreadChat();
+            };
+        }
+        return _chatForm;
+    }
+
+    private void OpenOrFocusChat()
+    {
+        if (string.IsNullOrEmpty(_activeTechName))
+            return;
+
+        var chat = EnsureChatForm();
+        if (chat.WindowState == FormWindowState.Minimized)
+            chat.WindowState = FormWindowState.Normal;
+
+        chat.Show();
+        chat.BringToFront();
+        chat.Activate();
+        ResetUnreadChat();
+    }
+
+    private void ResetUnreadChat()
+    {
+        if (_unreadChatCount == 0)
+            return;
+
+        _unreadChatCount = 0;
+        UpdateChatBadge();
+    }
+
+    private void UpdateChatBadge()
+    {
+        if (_btnChat.IsDisposed) return;
+        if (_unreadChatCount > 0)
+        {
+            _btnChat.Text = $"Sohbet ({_unreadChatCount})";
+            _btnChat.BackColor = Color.FromArgb(46, 115, 220);
+        }
+        else
+        {
+            _btnChat.Text = "Sohbet";
+            _btnChat.BackColor = Color.FromArgb(52, 62, 80);
+        }
+    }
+
+    private void CloseAndDisposeChatForm()
+    {
+        if (_chatForm is not null)
+        {
+            _chatForm.AllowRealClose = true;
+            if (!_chatForm.IsDisposed)
+            {
+                _chatForm.Close();
+                _chatForm.Dispose();
+            }
+            _chatForm = null;
+        }
+        _unreadChatCount = 0;
+        UpdateChatBadge();
+    }
+
+    private void OpenUpdateDialog()
+    {
+        using var dlg = new UpdateDialog(_config, GetCurrentVersionString(), ExitApp);
+        dlg.ShowDialog(this);
+    }
+
+    private static string GetCurrentVersionString()
+    {
+        var ver = typeof(ClientMainForm).Assembly.GetName().Version;
+        return ver is null ? "1.1.0" : $"{ver.Major}.{ver.Minor}.{Math.Max(0, ver.Build)}";
     }
 
     protected override void OnFormClosing(FormClosingEventArgs e)
@@ -312,6 +525,7 @@ public sealed class ClientMainForm : Form
     private async void ExitApp()
     {
         _allowClose = true;
+        CloseAndDisposeChatForm();
         _trayIcon.Visible = false;
         _trayIcon.Dispose();
         await _agent.DisposeAsync();

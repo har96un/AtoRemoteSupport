@@ -1,9 +1,11 @@
 using System.Drawing;
 using System.Media;
+using System.Reflection;
 using System.Text.Json;
 using HizliBaglan.Core.Protocol;
 using HizliBaglan.Core.Relay;
 using HizliBaglan.Core.Security;
+using HizliBaglan.Core.Updates;
 using HizliBaglan.Technician.Config;
 using HizliBaglan.Technician.Services;
 
@@ -23,6 +25,10 @@ public sealed class TechnicianMainForm : Form
     private readonly TextBox _txtTunnelToken = new();
     private readonly CheckBox _chkEmbedded = new();
     private readonly TextBox _txtExternalUrl = new();
+    private readonly TextBox _txtUpdateManifestUrl = new();
+    private Button _btnCheckUpdate = null!;
+    private bool _startupUpdateChecked;
+    private bool _updateCheckInProgress;
 
     private readonly TextBox _txtTargetId = new();
     private readonly TextBox _txtTargetPwd = new();
@@ -154,16 +160,88 @@ public sealed class TechnicianMainForm : Form
 
         Controls.Add(topBar);
 
+        // Bottom Update & Version Footer Bar
+        var footerBar = new Panel
+        {
+            Dock = DockStyle.Bottom,
+            Height = 38,
+            BackColor = Color.FromArgb(26, 30, 38),
+            Padding = new Padding(12, 5, 12, 5)
+        };
+
+        var footerGrid = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            RowCount = 1,
+            ColumnCount = 5,
+            BackColor = Color.Transparent,
+            Margin = Padding.Empty,
+            Padding = Padding.Empty
+        };
+        footerGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+        footerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        footerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        footerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+        footerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        footerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+
+        var lblVersion = new Label
+        {
+            Text = $"v{GetCurrentVersionString()}",
+            ForeColor = Color.FromArgb(145, 155, 175),
+            AutoSize = true,
+            Margin = new Padding(0, 5, 10, 0)
+        };
+        footerGrid.Controls.Add(lblVersion, 0, 0);
+
+        var lblUpdateUrl = new Label
+        {
+            Text = "Güncelleme URL:",
+            ForeColor = Color.FromArgb(165, 175, 195),
+            AutoSize = true,
+            Margin = new Padding(0, 5, 6, 0)
+        };
+        footerGrid.Controls.Add(lblUpdateUrl, 1, 0);
+
+        _txtUpdateManifestUrl.Dock = DockStyle.Fill;
+        _txtUpdateManifestUrl.BackColor = Color.FromArgb(20, 23, 29);
+        _txtUpdateManifestUrl.ForeColor = Color.White;
+        _txtUpdateManifestUrl.BorderStyle = BorderStyle.FixedSingle;
+        _txtUpdateManifestUrl.PlaceholderText = "https://.../update/manifest.json";
+        _txtUpdateManifestUrl.Text = _config.UpdateManifestUrl;
+        _txtUpdateManifestUrl.Margin = new Padding(0, 2, 8, 2);
+        footerGrid.Controls.Add(_txtUpdateManifestUrl, 2, 0);
+
+        var btnSaveUpdateUrl = MakeButton("URL Kaydet", Point.Empty, new Size(86, 26), Color.FromArgb(52, 62, 80));
+        btnSaveUpdateUrl.Margin = new Padding(0, 1, 6, 0);
+        btnSaveUpdateUrl.Click += (_, _) =>
+        {
+            _config.UpdateManifestUrl = _txtUpdateManifestUrl.Text.Trim();
+            _config.Save();
+            MessageBox.Show(this, "Güncelleme manifest URL'si kaydedildi.", "AtoRemoteSupport", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        };
+        footerGrid.Controls.Add(btnSaveUpdateUrl, 3, 0);
+
+        _btnCheckUpdate = MakeButton("Güncelleme Denetle", Point.Empty, new Size(148, 26), Color.FromArgb(46, 115, 220));
+        _btnCheckUpdate.Margin = new Padding(0, 1, 0, 0);
+        _btnCheckUpdate.Click += async (_, _) => await CheckForUpdatesAsync(interactive: true);
+        footerGrid.Controls.Add(_btnCheckUpdate, 4, 0);
+
+        footerBar.Controls.Add(footerGrid);
+        Controls.Add(footerBar);
+
         // Main Split Layout
         var split = new SplitContainer
         {
             Dock = DockStyle.Fill,
-            SplitterDistance = 420,
+            FixedPanel = FixedPanel.Panel1,
             BackColor = Color.FromArgb(22, 25, 32),
             Padding = new Padding(12)
         };
         Controls.Add(split);
         split.BringToFront();
+        split.SplitterDistance = 420;
+        Load += (_, _) => split.SplitterDistance = 420;
 
         // LEFT: Manual Connect + Saved Hosts
         var leftPanel = split.Panel1;
@@ -326,7 +404,12 @@ public sealed class TechnicianMainForm : Form
         if (_embeddedRelay is { IsRunning: true }) return;
         try
         {
-            _embeddedRelay = new RelayServer("0.0.0.0", _config.EmbeddedPort, _config.TechnicianKey);
+            _embeddedRelay = new RelayServer("0.0.0.0", _config.EmbeddedPort, _config.TechnicianKey)
+            {
+                UpdatesDirectory = string.IsNullOrWhiteSpace(_config.UpdatesDirectory)
+                    ? Path.Combine(AppContext.BaseDirectory, "updates")
+                    : _config.UpdatesDirectory
+            };
             _embeddedRelay.StatsChanged += () => BeginInvoke(() => UpdateStatusBar("Relay Aktif", _client.IsConnected));
             _embeddedRelay.Start();
             _btnToggleRelay.Text = "Relay Durdur";
@@ -426,6 +509,15 @@ public sealed class TechnicianMainForm : Form
     private void ExportCustomerServerJson()
     {
         string url = GetEffectiveServerUrlForCustomer();
+        string updateUrl = !string.IsNullOrWhiteSpace(_txtUpdateManifestUrl.Text)
+            ? _txtUpdateManifestUrl.Text.Trim()
+            : _config.UpdateManifestUrl.Trim();
+        if (!string.Equals(updateUrl, _config.UpdateManifestUrl, StringComparison.Ordinal))
+        {
+            _config.UpdateManifestUrl = updateUrl;
+            _config.Save();
+        }
+
         using var sfd = new SaveFileDialog
         {
             FileName = "server.json",
@@ -434,7 +526,14 @@ public sealed class TechnicianMainForm : Form
         };
         if (sfd.ShowDialog(this) == DialogResult.OK)
         {
-            string json = JsonSerializer.Serialize(new { ServerUrl = url }, new JsonSerializerOptions { WriteIndented = true });
+            var payload = new Dictionary<string, string>
+            {
+                ["ServerUrl"] = url
+            };
+            if (!string.IsNullOrWhiteSpace(updateUrl))
+                payload["UpdateManifestUrl"] = updateUrl;
+
+            string json = JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true });
             File.WriteAllText(sfd.FileName, json);
             MessageBox.Show(this, $"Kaydedildi: {sfd.FileName}\n\nBu dosyayı AtoRemoteSupport.exe ile aynı klasöre koyduğunuzda müşteri otomatik bu adrese bağlanır.", "Bilgi", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
@@ -557,6 +656,174 @@ public sealed class TechnicianMainForm : Form
             TopMost = true;
             TopMost = false;
         });
+    }
+
+    protected override void OnShown(EventArgs e)
+    {
+        base.OnShown(e);
+        if (!_startupUpdateChecked && !string.IsNullOrWhiteSpace(_config.UpdateManifestUrl))
+        {
+            _startupUpdateChecked = true;
+            _ = CheckForUpdatesAsync(interactive: false);
+        }
+    }
+
+    private async Task CheckForUpdatesAsync(bool interactive)
+    {
+        if (_updateCheckInProgress || IsDisposed)
+            return;
+
+        string manifestUrl = _txtUpdateManifestUrl.Text.Trim();
+        if (interactive)
+        {
+            _config.UpdateManifestUrl = manifestUrl;
+            _config.Save();
+        }
+        else
+        {
+            manifestUrl = _config.UpdateManifestUrl.Trim();
+        }
+
+        if (string.IsNullOrWhiteSpace(manifestUrl))
+        {
+            if (interactive)
+                MessageBox.Show(this, "Lütfen geçerli bir Güncelleme Manifest URL'si girin.", "Güncelleme", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+
+        _updateCheckInProgress = true;
+        if (interactive)
+        {
+            _btnCheckUpdate.Enabled = false;
+            _btnCheckUpdate.Text = "Denetleniyor...";
+        }
+
+        try
+        {
+            string currentVer = GetCurrentVersionString();
+            using var updateService = new UpdateService();
+            var result = await updateService.CheckForUpdateAsync(manifestUrl, currentVer, isTechnician: true);
+            if (IsDisposed)
+                return;
+
+            if (result.Error is not null)
+            {
+                if (interactive)
+                    MessageBox.Show(this, $"Güncelleme kontrolü başarısız: {result.Error}", "Güncelleme", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            if (!result.IsUpdateAvailable || result.Artifact is null)
+            {
+                if (interactive)
+                    MessageBox.Show(this, $"Uygulamanız güncel (v{currentVer}).", "Güncelleme", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            string notesBlock = string.IsNullOrWhiteSpace(result.Notes) ? string.Empty : $"\n\nSürüm Notları:\n{result.Notes}";
+            string prompt = $"Yeni sürüm mevcut: v{result.LatestVersion} (Mevcut: v{currentVer}){notesBlock}\n\nŞimdi indirip güncellemek istiyor musunuz?";
+            string caption = result.Mandatory ? "Zorunlu Güncelleme" : "Güncelleme Mevcut";
+            if (MessageBox.Show(this, prompt, caption, MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes)
+            {
+                await DownloadAndApplyUpdateAsync(updateService, result.Artifact, manifestUrl);
+            }
+        }
+        catch (Exception ex)
+        {
+            if (interactive && !IsDisposed)
+                MessageBox.Show(this, $"Güncelleme hatası: {ex.Message}", "Güncelleme", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+        finally
+        {
+            _updateCheckInProgress = false;
+            if (interactive && !IsDisposed)
+            {
+                _btnCheckUpdate.Enabled = true;
+                _btnCheckUpdate.Text = "Güncelleme Denetle";
+            }
+        }
+    }
+
+    private async Task DownloadAndApplyUpdateAsync(UpdateService updateService, UpdateArtifact artifact, string manifestUrl)
+    {
+        using var cts = new CancellationTokenSource();
+        using var dlg = new Form
+        {
+            Text = "Güncelleme İndiriliyor",
+            Size = new Size(420, 155),
+            FormBorderStyle = FormBorderStyle.FixedDialog,
+            MaximizeBox = false,
+            MinimizeBox = false,
+            StartPosition = FormStartPosition.CenterParent,
+            BackColor = Color.FromArgb(24, 27, 34),
+            ForeColor = Color.White,
+            Font = new Font("Segoe UI", 9.5f)
+        };
+
+        var lbl = new Label
+        {
+            Text = "Güncelleme indiriliyor ve SHA-256 doğrulanıyor...",
+            Location = new Point(16, 16),
+            Size = new Size(372, 22)
+        };
+        var bar = new ProgressBar
+        {
+            Location = new Point(16, 46),
+            Size = new Size(372, 22),
+            Minimum = 0,
+            Maximum = 100
+        };
+        var btnCancel = MakeButton("İptal", new Point(308, 80), new Size(80, 28), Color.FromArgb(135, 45, 55));
+        btnCancel.Click += (_, _) => cts.Cancel();
+
+        dlg.Controls.Add(lbl);
+        dlg.Controls.Add(bar);
+        dlg.Controls.Add(btnCancel);
+        dlg.FormClosing += (_, _) => cts.Cancel();
+
+        var progress = new Progress<int>(pct =>
+        {
+            if (!dlg.IsDisposed)
+            {
+                bar.Value = Math.Clamp(pct, 0, 100);
+                lbl.Text = $"Güncelleme indiriliyor... %{pct}";
+            }
+        });
+
+        dlg.Show(this);
+        try
+        {
+            string stagedPath = await updateService.DownloadAndVerifyAsync(artifact, manifestUrl, progress, cts.Token);
+            string targetExe = Environment.ProcessPath ?? Application.ExecutablePath;
+            string scriptPath = UpdateService.CreateApplyUpdateScript(stagedPath, targetExe, Environment.ProcessId);
+            UpdateService.LaunchUpdaterAndPrepareExit(scriptPath);
+            dlg.Close();
+            Close();
+        }
+        catch (OperationCanceledException)
+        {
+            if (!dlg.IsDisposed) dlg.Close();
+        }
+        catch (Exception ex)
+        {
+            if (!dlg.IsDisposed) dlg.Close();
+            if (!IsDisposed)
+                MessageBox.Show(this, $"Güncelleme indirilemedi veya doğrulanamadı: {ex.Message}", "Güncelleme Hatası", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+    }
+
+    private static string GetCurrentVersionString()
+    {
+        var infoVer = typeof(TechnicianMainForm).Assembly
+            .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+        if (!string.IsNullOrWhiteSpace(infoVer))
+        {
+            int plusIdx = infoVer.IndexOf('+');
+            return plusIdx >= 0 ? infoVer[..plusIdx] : infoVer;
+        }
+
+        Version? ver = typeof(TechnicianMainForm).Assembly.GetName().Version;
+        return ver is not null ? $"{ver.Major}.{ver.Minor}.{Math.Max(0, ver.Build)}" : "1.1.0";
     }
 
     protected override async void OnFormClosing(FormClosingEventArgs e)
