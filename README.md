@@ -1,5 +1,7 @@
 # AtoRemoteSupport — Hafif, Hızlı Uzak Bağlantı & Destek Sistemi
 
+> **Proje Hafızası & Cloudflare / 7/24 Relay Devir Rehberi:** Bugüne kadar yapılan tüm geliştirmeler, mimari özet ve Relay sunucusunun Cloudflare/Docker üzerine alınması için [PROJECT_MEMORY.md](PROJECT_MEMORY.md) ve [AGENTS.md](AGENTS.md) dosyalarına bakın. Derleme ve sıkıştırılmış tek-dosya çıktı üretimi için `scripts/publish-release.ps1` kullanılır.
+
 Kendi işlerinizde ve müşterilerinize uzaktan destek verirken kullanabileceğiniz, düşük CPU/RAM tüketimli, **ID/Şifre** ve **İzinsiz Direkt Servis Çağrısı** destekli Windows uzak bağlantı paketi.
 
 ## Hazır Çıktılar (`publish/`)

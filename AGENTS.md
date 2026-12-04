@@ -3,9 +3,8 @@
 ## Proje Özeti
 `AtoRemoteSupport` (`HizliBaglan.sln`), .NET 8 üzerinde geliştirilen hafif Windows uzak bağlantı ve teknik destek sistemidir. **ID/Şifre** ile bağlantının yanı sıra **İzinsiz Direkt Servis Çağrısı** ve **Cloudflare Zero Trust Tüneli** destekler.
 
-- **GitHub:** https://github.com/har96un/AtoRemoteSupport (Private)
-- **Yerel Dizin (Ev PC):** `C:\Users\harun\.gemini\antigravity\scratch\HizliBaglan`
-- **Yerel Dizin (İş PC):** `C:\Users\Harun.SIMSEK\.gemini\antigravity\scratch\HizliBaglan`
+- **GitHub:** https://github.com/har96un/AtoRemoteSupport (Public)
+- **Proje Hafızası & Cloudflare Devir Rehberi:** [PROJECT_MEMORY.md](PROJECT_MEMORY.md)
 
 ---
 
