@@ -46,6 +46,9 @@ public enum PacketType : byte
     DirListRequest = 0x48,
     DirListResponse = 0x49,
     DirectDownloadRequest = 0x4A,
+    DirectDownloadMultiRequest = 0x4B,
+    TransferBatchInfo = 0x4C,
+    TransferBatchComplete = 0x4D,
 
     // Chat & Nudge (0x50 - 0x5F)
     ChatMessage = 0x50,

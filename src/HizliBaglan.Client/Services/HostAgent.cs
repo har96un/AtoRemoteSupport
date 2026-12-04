@@ -7,6 +7,7 @@ using HizliBaglan.Client.Transfer;
 using HizliBaglan.Core.Input;
 using HizliBaglan.Core.Protocol;
 using HizliBaglan.Core.Security;
+using HizliBaglan.Core.Transfer;
 using HizliBaglan.Core.Transport;
 
 namespace HizliBaglan.Client.Services;
@@ -104,6 +105,9 @@ public sealed class HostAgent : IAsyncDisposable
 
     public void Start()
     {
+        _ = Task.Run(() => TransferPathHelper.CleanupStaleSubdirectories(
+            Path.Combine(Path.GetTempPath(), "AtoRemoteSupport_HostIn"),
+            TimeSpan.FromHours(24)));
         _connectionTask = Task.Run(ConnectionLoopAsync);
         _pingTask = Task.Run(PingLoopAsync);
     }
@@ -458,6 +462,14 @@ public sealed class HostAgent : IAsyncDisposable
                 var (sid, batchId, remotePath) = PacketCodec.ReadDirectDownloadRequest(payload.Span);
                 if (_activeSession?.SessionId == sid)
                     _activeSession.FileManager.HandleDirectDownloadRequest(batchId, remotePath);
+                return Task.CompletedTask;
+            }
+            case PacketType.DirectDownloadMultiRequest:
+            {
+                var (sid, batchId, remotePaths) = PacketCodec.ReadDirectDownloadMultiRequest(payload.Span);
+                var s = _activeSession;
+                if (s is not null && s.SessionId == sid)
+                    s.FileManager.HandleDirectDownloadMultiRequest(batchId, remotePaths);
                 return Task.CompletedTask;
             }
             case PacketType.ChatMessage:

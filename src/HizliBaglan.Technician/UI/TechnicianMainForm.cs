@@ -5,6 +5,7 @@ using System.Text.Json;
 using HizliBaglan.Core.Protocol;
 using HizliBaglan.Core.Relay;
 using HizliBaglan.Core.Security;
+using HizliBaglan.Core.Transfer;
 using HizliBaglan.Core.Updates;
 using HizliBaglan.Technician.Config;
 using HizliBaglan.Technician.Services;
@@ -387,6 +388,10 @@ public sealed class TechnicianMainForm : Form
 
     private void StartInfrastructure()
     {
+        _ = Task.Run(() => TransferPathHelper.CleanupStaleSubdirectories(
+            Path.Combine(Path.GetTempPath(), "AtoRemoteSupport_TechIn"),
+            TimeSpan.FromHours(24)));
+
         if (_config.UseEmbeddedRelay)
         {
             StartEmbeddedRelay();

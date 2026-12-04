@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
 using System.Net.WebSockets;
@@ -6,6 +7,7 @@ using System.Text;
 using HizliBaglan.Core.Protocol;
 using HizliBaglan.Core.Relay;
 using HizliBaglan.Core.Security;
+using HizliBaglan.Core.Transfer;
 using HizliBaglan.Core.Transport;
 using Xunit;
 
@@ -380,6 +382,411 @@ public sealed class RelayEndToEndTests
             if (File.Exists(secretOutside))
                 File.Delete(secretOutside);
         }
+    }
+
+    [Fact]
+    public async Task DirectDownloadMultiRequest_RoutesBatchInfoFilesAndComplete_WithoutClipboardBatchReady()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"HizliBaglanMultiDl_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+
+        try
+        {
+            byte[] file1Bytes = new byte[70_000];
+            byte[] file2Bytes = Encoding.UTF8.GetBytes("İkinci dosya içeriği — Türkçe UTF-8!");
+            RandomNumberGenerator.Fill(file1Bytes);
+
+            string file1Path = Path.Combine(tempRoot, "arsiv.bin");
+            string file2Path = Path.Combine(tempRoot, "notlar.txt");
+            await File.WriteAllBytesAsync(file1Path, file1Bytes);
+            await File.WriteAllBytesAsync(file2Path, file2Bytes);
+
+            long expectedTotalBytes = file1Bytes.Length + file2Bytes.Length;
+            const uint expectedBatchId = 42;
+
+            await using var relay = new RelayServer("127.0.0.1", 0, "multi-dl-key");
+            relay.Start();
+
+            var (hostWs, hostCh, techWs, techCh, sid) = await EstablishDirectSessionAsync(
+                relay.ListeningPort, "multi-dl-key", "333444555", "HOST-DL");
+
+            var hostReceivedMultiReq = new TaskCompletionSource<(uint Sid, uint BatchId, List<string> Paths)>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var batchInfoTcs = new TaskCompletionSource<(uint BatchId, FileTransferPurpose Purpose, long TotalBytes, int FileCount)>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var batchCompleteTcs = new TaskCompletionSource<(uint BatchId, FileTransferPurpose Purpose, bool Cancelled)>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            var incomingBuffers = new ConcurrentDictionary<uint, (string RelPath, MemoryStream Buffer)>();
+            var completedFiles = new ConcurrentDictionary<string, (byte[] Data, byte[] ExpectedSha, byte[] ActualSha)>();
+            int clipboardBatchReadyCount = 0;
+
+            hostCh.PacketReceived += (type, payload, rawFrame) =>
+            {
+                if (type == PacketType.DirectDownloadMultiRequest)
+                {
+                    var req = PacketCodec.ReadDirectDownloadMultiRequest(payload.Span);
+                    hostReceivedMultiReq.TrySetResult(req);
+
+                    _ = Task.Run(async () =>
+                    {
+                        var sourceFiles = new[]
+                        {
+                            (RelPath: Path.GetFileName(req.RemotePaths[0]), Bytes: await File.ReadAllBytesAsync(req.RemotePaths[0])),
+                            (RelPath: Path.GetFileName(req.RemotePaths[1]), Bytes: await File.ReadAllBytesAsync(req.RemotePaths[1]))
+                        };
+
+                        long total = sourceFiles.Sum(f => (long)f.Bytes.Length);
+                        hostCh.Enqueue(
+                            PacketCodec.BuildTransferBatchInfo(sid, req.BatchId, FileTransferPurpose.DirectDownload, total, sourceFiles.Length),
+                            SendPriority.Low);
+
+                        uint nextFileId = 1;
+                        foreach (var f in sourceFiles)
+                        {
+                            uint fid = nextFileId++;
+                            hostCh.Enqueue(
+                                PacketCodec.BuildFileTransferStart(sid, req.BatchId, fid, FileTransferPurpose.DirectDownload, f.RelPath, f.Bytes.Length, false),
+                                SendPriority.Low);
+
+                            const int chunkSize = 32768;
+                            for (int offset = 0; offset < f.Bytes.Length; offset += chunkSize)
+                            {
+                                int len = Math.Min(chunkSize, f.Bytes.Length - offset);
+                                hostCh.Enqueue(
+                                    PacketCodec.BuildFileTransferChunk(sid, fid, offset, f.Bytes.AsSpan(offset, len)),
+                                    SendPriority.Low);
+                            }
+
+                            hostCh.Enqueue(
+                                PacketCodec.BuildFileTransferComplete(sid, fid, SHA256.HashData(f.Bytes)),
+                                SendPriority.Low);
+                        }
+
+                        hostCh.Enqueue(
+                            PacketCodec.BuildTransferBatchComplete(sid, req.BatchId, FileTransferPurpose.DirectDownload, cancelled: false),
+                            SendPriority.Low);
+                    });
+                }
+                return Task.CompletedTask;
+            };
+
+            techCh.PacketReceived += (type, payload, _) =>
+            {
+                switch (type)
+                {
+                    case PacketType.TransferBatchInfo:
+                    {
+                        var (_, bid, purpose, totalBytes, fileCount) = PacketCodec.ReadTransferBatchInfo(payload.Span);
+                        batchInfoTcs.TrySetResult((bid, purpose, totalBytes, fileCount));
+                        break;
+                    }
+                    case PacketType.FileTransferStart:
+                    {
+                        var (_, _, fid, _, relPath, _, _, _) = PacketCodec.ReadFileTransferStart(payload.Span);
+                        incomingBuffers[fid] = (relPath, new MemoryStream());
+                        break;
+                    }
+                    case PacketType.FileTransferChunk:
+                    {
+                        var (_, fid, offset, data) = PacketCodec.ReadFileTransferChunk(payload.Span);
+                        if (incomingBuffers.TryGetValue(fid, out var entry))
+                        {
+                            if (entry.Buffer.Position != offset)
+                                entry.Buffer.Seek(offset, SeekOrigin.Begin);
+                            entry.Buffer.Write(data, 0, data.Length);
+                        }
+                        break;
+                    }
+                    case PacketType.FileTransferComplete:
+                    {
+                        var (_, fid, expectedSha) = PacketCodec.ReadFileTransferComplete(payload.Span);
+                        if (incomingBuffers.TryRemove(fid, out var entry))
+                        {
+                            byte[] bytes = entry.Buffer.ToArray();
+                            entry.Buffer.Dispose();
+                            completedFiles[entry.RelPath] = (bytes, expectedSha, SHA256.HashData(bytes));
+                        }
+                        break;
+                    }
+                    case PacketType.ClipboardBatchReady:
+                        Interlocked.Increment(ref clipboardBatchReadyCount);
+                        break;
+                    case PacketType.TransferBatchComplete:
+                    {
+                        var (_, bid, purpose, cancelled) = PacketCodec.ReadTransferBatchComplete(payload.Span);
+                        batchCompleteTcs.TrySetResult((bid, purpose, cancelled));
+                        break;
+                    }
+                }
+                return Task.CompletedTask;
+            };
+
+            techCh.Enqueue(
+                PacketCodec.BuildDirectDownloadMultiRequest(sid, expectedBatchId, [file1Path, file2Path]),
+                SendPriority.High);
+
+            var reqInfo = await hostReceivedMultiReq.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(sid, reqInfo.Sid);
+            Assert.Equal(expectedBatchId, reqInfo.BatchId);
+            Assert.Equal([file1Path, file2Path], reqInfo.Paths);
+
+            var batchInfo = await batchInfoTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(expectedBatchId, batchInfo.BatchId);
+            Assert.Equal(FileTransferPurpose.DirectDownload, batchInfo.Purpose);
+            Assert.Equal(expectedTotalBytes, batchInfo.TotalBytes);
+            Assert.Equal(2, batchInfo.FileCount);
+
+            var batchComplete = await batchCompleteTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(expectedBatchId, batchComplete.BatchId);
+            Assert.Equal(FileTransferPurpose.DirectDownload, batchComplete.Purpose);
+            Assert.False(batchComplete.Cancelled);
+
+            // Allow a brief window to ensure no delayed ClipboardBatchReady arrives
+            await Task.Delay(150);
+            Assert.Equal(0, Volatile.Read(ref clipboardBatchReadyCount));
+
+            Assert.Equal(2, completedFiles.Count);
+            Assert.Equal(file1Bytes, completedFiles["arsiv.bin"].Data);
+            Assert.Equal(completedFiles["arsiv.bin"].ExpectedSha, completedFiles["arsiv.bin"].ActualSha);
+            Assert.Equal(file2Bytes, completedFiles["notlar.txt"].Data);
+            Assert.Equal(completedFiles["notlar.txt"].ExpectedSha, completedFiles["notlar.txt"].ActualSha);
+
+            await hostCh.DisposeAsync();
+            await techCh.DisposeAsync();
+            hostWs.Dispose();
+            techWs.Dispose();
+        }
+        finally
+        {
+            TransferPathHelper.CleanupDirectorySafe(tempRoot);
+        }
+    }
+
+    [Fact]
+    public async Task FileTransferCancel_PerBatch_CancelsTargetedBatchWhilePreservingConcurrentBatch()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"HizliBaglanPerBatchCancel_{Guid.NewGuid():N}");
+        string techOutDir = Path.Combine(tempRoot, "tech_out");
+        Directory.CreateDirectory(techOutDir);
+
+        try
+        {
+            const uint batchCancelled = 101;
+            const uint batchPreserved = 102;
+            byte[] cancelPayload = new byte[128 * 1024];
+            byte[] keepPayload = new byte[96 * 1024];
+            RandomNumberGenerator.Fill(cancelPayload);
+            RandomNumberGenerator.Fill(keepPayload);
+            byte[] keepExpectedSha = SHA256.HashData(keepPayload);
+
+            await using var relay = new RelayServer("127.0.0.1", 0, "cancel-batch-key");
+            relay.Start();
+
+            var (hostWs, hostCh, techWs, techCh, sid) = await EstablishDirectSessionAsync(
+                relay.ListeningPort, "cancel-batch-key", "777888999", "HOST-CANCEL");
+
+            var cancelledBatches = new ConcurrentDictionary<uint, bool>();
+            var batch1CancelReceivedOnHost = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            var batch1CompleteTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var batch2CompleteTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var batch1FirstChunkTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            var techIncoming = new ConcurrentDictionary<uint, (uint BatchId, string DestPath, MemoryStream Buffer)>();
+            var techCompletedByBatch = new ConcurrentDictionary<uint, string>();
+
+            hostCh.PacketReceived += (type, payload, _) =>
+            {
+                if (type == PacketType.FileTransferCancel)
+                {
+                    var (_, bid) = PacketCodec.ReadFileTransferCancel(payload.Span);
+                    cancelledBatches[bid] = true;
+                    if (bid == batchCancelled)
+                        batch1CancelReceivedOnHost.TrySetResult();
+                }
+                return Task.CompletedTask;
+            };
+
+            techCh.PacketReceived += (type, payload, _) =>
+            {
+                switch (type)
+                {
+                    case PacketType.FileTransferStart:
+                    {
+                        var (_, bid, fid, _, relPath, _, _, _) = PacketCodec.ReadFileTransferStart(payload.Span);
+                        if (cancelledBatches.ContainsKey(bid))
+                            break;
+                        string batchDir = Path.Combine(techOutDir, $"batch_{bid}");
+                        Directory.CreateDirectory(batchDir);
+                        string destPath = AuthCrypto.SanitizeRelativePath(relPath, batchDir);
+                        techIncoming[fid] = (bid, destPath, new MemoryStream());
+                        break;
+                    }
+                    case PacketType.FileTransferChunk:
+                    {
+                        var (_, fid, offset, data) = PacketCodec.ReadFileTransferChunk(payload.Span);
+                        if (techIncoming.TryGetValue(fid, out var st) && !cancelledBatches.ContainsKey(st.BatchId))
+                        {
+                            if (st.Buffer.Position != offset)
+                                st.Buffer.Seek(offset, SeekOrigin.Begin);
+                            st.Buffer.Write(data, 0, data.Length);
+                            if (st.BatchId == batchCancelled)
+                                batch1FirstChunkTcs.TrySetResult();
+                        }
+                        break;
+                    }
+                    case PacketType.FileTransferComplete:
+                    {
+                        var (_, fid, expectedSha) = PacketCodec.ReadFileTransferComplete(payload.Span);
+                        if (techIncoming.TryRemove(fid, out var st))
+                        {
+                            byte[] bytes = st.Buffer.ToArray();
+                            st.Buffer.Dispose();
+                            if (SHA256.HashData(bytes).AsSpan().SequenceEqual(expectedSha))
+                            {
+                                File.WriteAllBytes(st.DestPath, bytes);
+                                techCompletedByBatch[st.BatchId] = st.DestPath;
+                            }
+                        }
+                        break;
+                    }
+                    case PacketType.TransferBatchComplete:
+                    {
+                        var (_, bid, _, cancelled) = PacketCodec.ReadTransferBatchComplete(payload.Span);
+                        if (cancelled)
+                        {
+                            cancelledBatches[bid] = true;
+                            foreach (var kv in techIncoming.Where(x => x.Value.BatchId == bid).ToList())
+                            {
+                                if (techIncoming.TryRemove(kv.Key, out var removed))
+                                    removed.Buffer.Dispose();
+                            }
+                        }
+                        if (bid == batchCancelled) batch1CompleteTcs.TrySetResult(cancelled);
+                        else if (bid == batchPreserved) batch2CompleteTcs.TrySetResult(cancelled);
+                        break;
+                    }
+                }
+                return Task.CompletedTask;
+            };
+
+            // Stream batch 1 (will be cancelled after first chunk) and batch 2 (must finish intact) concurrently
+            Task streamBatch1 = Task.Run(async () =>
+            {
+                const uint fileId = 1001;
+                hostCh.Enqueue(PacketCodec.BuildTransferBatchInfo(sid, batchCancelled, FileTransferPurpose.DirectDownload, cancelPayload.Length, 1), SendPriority.Low);
+                hostCh.Enqueue(PacketCodec.BuildFileTransferStart(sid, batchCancelled, fileId, FileTransferPurpose.DirectDownload, "iptal_edilecek.bin", cancelPayload.Length, false), SendPriority.Low);
+
+                const int chunk = 32 * 1024;
+                hostCh.Enqueue(PacketCodec.BuildFileTransferChunk(sid, fileId, 0, cancelPayload.AsSpan(0, chunk)), SendPriority.Low);
+
+                // Wait until technician sends per-batch cancel for batchCancelled
+                await batch1CancelReceivedOnHost.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+                if (cancelledBatches.ContainsKey(batchCancelled))
+                {
+                    hostCh.Enqueue(PacketCodec.BuildTransferBatchComplete(sid, batchCancelled, FileTransferPurpose.DirectDownload, cancelled: true), SendPriority.Low);
+                    return;
+                }
+            });
+
+            Task streamBatch2 = Task.Run(async () =>
+            {
+                const uint fileId = 2001;
+                hostCh.Enqueue(PacketCodec.BuildTransferBatchInfo(sid, batchPreserved, FileTransferPurpose.DirectDownload, keepPayload.Length, 1), SendPriority.Low);
+                hostCh.Enqueue(PacketCodec.BuildFileTransferStart(sid, batchPreserved, fileId, FileTransferPurpose.DirectDownload, "korunacak.bin", keepPayload.Length, false), SendPriority.Low);
+
+                const int chunk = 32 * 1024;
+                for (int offset = 0; offset < keepPayload.Length; offset += chunk)
+                {
+                    Assert.False(cancelledBatches.ContainsKey(batchPreserved));
+                    int len = Math.Min(chunk, keepPayload.Length - offset);
+                    hostCh.Enqueue(PacketCodec.BuildFileTransferChunk(sid, fileId, offset, keepPayload.AsSpan(offset, len)), SendPriority.Low);
+                    await Task.Delay(15);
+                }
+
+                hostCh.Enqueue(PacketCodec.BuildFileTransferComplete(sid, fileId, keepExpectedSha), SendPriority.Low);
+                hostCh.Enqueue(PacketCodec.BuildTransferBatchComplete(sid, batchPreserved, FileTransferPurpose.DirectDownload, cancelled: false), SendPriority.Low);
+            });
+
+            // Once batch 1's first chunk arrives at technician, cancel ONLY batch 1
+            await batch1FirstChunkTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            cancelledBatches[batchCancelled] = true;
+            techCh.Enqueue(PacketCodec.BuildFileTransferCancel(sid, batchCancelled), SendPriority.High);
+
+            await Task.WhenAll(streamBatch1, streamBatch2).WaitAsync(TimeSpan.FromSeconds(5));
+
+            bool batch1WasCancelled = await batch1CompleteTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            bool batch2WasCancelled = await batch2CompleteTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.True(batch1WasCancelled);
+            Assert.False(batch2WasCancelled);
+
+            Assert.False(techCompletedByBatch.ContainsKey(batchCancelled));
+            Assert.True(techCompletedByBatch.TryGetValue(batchPreserved, out string? savedPath));
+            Assert.True(File.Exists(savedPath));
+            Assert.Equal(keepPayload, await File.ReadAllBytesAsync(savedPath!));
+
+            await hostCh.DisposeAsync();
+            await techCh.DisposeAsync();
+            hostWs.Dispose();
+            techWs.Dispose();
+        }
+        finally
+        {
+            TransferPathHelper.CleanupDirectorySafe(tempRoot);
+        }
+    }
+
+    private static async Task<(ClientWebSocket HostWs, WebSocketChannel HostCh, ClientWebSocket TechWs, WebSocketChannel TechCh, uint SessionId)>
+        EstablishDirectSessionAsync(int port, string techKey, string deviceId, string machineName)
+    {
+        var (hostWs, hostCh) = await ConnectWsAsync(port);
+        var (techWs, techCh) = await ConnectWsAsync(port);
+
+        var hostAck = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var techAck = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sessionAccepted = new TaskCompletionSource<uint>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        Task HostHandshake(PacketType type, ReadOnlyMemory<byte> payload, ReadOnlyMemory<byte> _)
+        {
+            if (type == PacketType.RegisterHostAck)
+                hostAck.TrySetResult(PacketCodec.ReadRegisterHostAck(payload.Span).Accepted);
+            else if (type == PacketType.IncomingSession)
+            {
+                var (sid, reqId, _, _) = PacketCodec.ReadIncomingSession(payload.Span);
+                hostCh.Enqueue(PacketCodec.BuildSessionResult(sid, reqId, true, "OK", [new MonitorInfo(0, "Ekran 1", 1920, 1080, true)], machineName));
+            }
+            return Task.CompletedTask;
+        }
+
+        Task TechHandshake(PacketType type, ReadOnlyMemory<byte> payload, ReadOnlyMemory<byte> _)
+        {
+            if (type == PacketType.RegisterTechnicianAck)
+                techAck.TrySetResult(PacketCodec.ReadRegisterTechnicianAck(payload.Span).Accepted);
+            else if (type == PacketType.SessionResult)
+            {
+                var res = PacketCodec.ReadSessionResult(payload.Span);
+                if (res.Accepted) sessionAccepted.TrySetResult(res.SessionId);
+            }
+            return Task.CompletedTask;
+        }
+
+        hostCh.PacketReceived += HostHandshake;
+        techCh.PacketReceived += TechHandshake;
+
+        hostCh.Enqueue(PacketCodec.BuildRegisterHost(deviceId, machineName, "Kullanıcı"));
+        techCh.Enqueue(PacketCodec.BuildRegisterTechnician(techKey, "Harun"));
+        Assert.True(await hostAck.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.True(await techAck.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+
+        hostCh.Enqueue(PacketCodec.BuildServiceCallCreate("Kullanıcı", "Test oturumu"));
+        await Task.Delay(100);
+        techCh.Enqueue(PacketCodec.BuildConnectRequest(100, deviceId, ConnectMode.DirectServiceCall));
+        uint sid = await sessionAccepted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        hostCh.PacketReceived -= HostHandshake;
+        techCh.PacketReceived -= TechHandshake;
+
+        return (hostWs, hostCh, techWs, techCh, sid);
     }
 
     private static async Task<string> SendRawHttpGetAsync(int port, string rawPath)

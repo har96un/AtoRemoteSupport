@@ -3,6 +3,7 @@ using System.Net.WebSockets;
 using System.Security.Cryptography;
 using HizliBaglan.Core.Protocol;
 using HizliBaglan.Core.Security;
+using HizliBaglan.Core.Transfer;
 using HizliBaglan.Core.Transport;
 
 namespace HizliBaglan.Technician.Services;
@@ -27,12 +28,16 @@ public sealed class RemoteSession : IDisposable
     private readonly ConcurrentDictionary<uint, List<string>> _batchRootPaths = new();
     private readonly ConcurrentDictionary<uint, long> _batchBytesTransferred = new();
     private readonly ConcurrentDictionary<uint, long> _batchTotalBytes = new();
+    private readonly ConcurrentDictionary<uint, FileTransferPurpose> _batchPurposes = new();
+    private readonly ConcurrentDictionary<uint, DateTime> _batchStartUtc = new();
+    private readonly ConcurrentDictionary<uint, int> _batchFileCounts = new();
+    private readonly ConcurrentDictionary<uint, bool> _cancelledBatches = new();
     private readonly ConcurrentDictionary<uint, TaskCompletionSource<(bool Success, string CurrentPath, string Error, List<RemoteDirEntry> Entries)>> _pendingDirLists = new();
 
     private int _nextBatchId = 100;
     private int _nextFileId = 100;
     private int _nextDirReqId = 1;
-    private volatile bool _cancelled;
+    private volatile bool _disposed;
 
     public uint SessionId { get; }
     public string DeviceId { get; }
@@ -48,6 +53,7 @@ public sealed class RemoteSession : IDisposable
     public event Action<uint, long, List<RemoteFileMetadata>>? ClipboardFilesAnnounced;
     public event Action<uint, string[]>? ClipboardFilesDownloaded;
     public event Action<uint, long, long, string>? TransferProgress;
+    public event Action<uint, FileTransferPurpose, bool>? TransferBatchCompleted;
     public event Action<string>? DirectDownloadCompleted;
     public event Action<string, string, long>? ChatMessageReceived;
     public event Action<string>? SessionEnded;
@@ -100,23 +106,47 @@ public sealed class RemoteSession : IDisposable
     public void SendNudge()
         => _channel.Enqueue(PacketCodec.BuildScreenNudge(SessionId, TechnicianName), SendPriority.High);
 
+    public double GetBatchSpeedBytesPerSec(uint batchId)
+    {
+        if (!_batchStartUtc.TryGetValue(batchId, out var startUtc) ||
+            !_batchBytesTransferred.TryGetValue(batchId, out long bytes))
+        {
+            return 0;
+        }
+
+        double elapsedSec = (DateTime.UtcNow - startUtc).TotalSeconds;
+        return elapsedSec < 0.05 ? 0 : bytes / elapsedSec;
+    }
+
     public void RequestClipboardFiles(uint batchId, long totalBytes)
     {
-        _cancelled = false;
         _batchTotalBytes[batchId] = totalBytes;
         _batchBytesTransferred[batchId] = 0;
+        _batchPurposes[batchId] = FileTransferPurpose.ClipboardPaste;
+        _batchStartUtc[batchId] = DateTime.UtcNow;
         _batchBaseDirs[batchId] = Path.Combine(Path.GetTempPath(), "AtoRemoteSupport_TechIn", batchId.ToString());
         _channel.Enqueue(PacketCodec.BuildClipboardFilesRequest(SessionId, batchId), SendPriority.High);
     }
 
-    public void RequestDirectDownload(string remotePath, string targetLocalDir)
+    public uint RequestDirectDownloads(IReadOnlyList<string> remotePaths, string targetLocalDir)
     {
-        _cancelled = false;
+        ArgumentNullException.ThrowIfNull(remotePaths);
+        if (remotePaths.Count == 0 || remotePaths.All(string.IsNullOrWhiteSpace))
+            throw new ArgumentException("İndirilecek en az bir uzak yol belirtilmelidir.", nameof(remotePaths));
+        if (string.IsNullOrWhiteSpace(targetLocalDir))
+            throw new ArgumentException("Hedef yerel klasör belirtilmelidir.", nameof(targetLocalDir));
+
         uint batchId = (uint)Interlocked.Increment(ref _nextBatchId);
         _batchBaseDirs[batchId] = targetLocalDir;
+        _batchPurposes[batchId] = FileTransferPurpose.DirectDownload;
+        _batchStartUtc[batchId] = DateTime.UtcNow;
         _batchBytesTransferred[batchId] = 0;
-        _channel.Enqueue(PacketCodec.BuildDirectDownloadRequest(SessionId, batchId, remotePath), SendPriority.High);
+        _channel.Enqueue(PacketCodec.BuildDirectDownloadMultiRequest(SessionId, batchId, remotePaths), SendPriority.High);
+        return batchId;
     }
+
+    public void RequestDirectDownload(string remotePath, string targetLocalDir)
+        => RequestDirectDownloads([remotePath], targetLocalDir);
 
     public async Task<(bool Success, string CurrentPath, string Error, List<RemoteDirEntry> Entries)> RequestDirListAsync(string path)
     {
@@ -134,16 +164,21 @@ public sealed class RemoteSession : IDisposable
         }
     }
 
-    public void UploadPaths(string[] localPaths, bool triggerPaste, string targetRemoteFolder = "")
+    public uint UploadPaths(string[] localPaths, bool triggerPaste, string targetRemoteFolder = "")
     {
-        _cancelled = false;
-        uint batchId = (uint)Interlocked.Increment(ref _nextBatchId);
         var items = ExpandPaths(localPaths, out long totalSize);
-        if (items.Count == 0) return;
+        if (items.Count == 0) return 0;
 
+        uint batchId = (uint)Interlocked.Increment(ref _nextBatchId);
         var purpose = string.IsNullOrWhiteSpace(targetRemoteFolder)
             ? FileTransferPurpose.ClipboardPaste
             : FileTransferPurpose.DirectUploadToPath;
+
+        _batchPurposes[batchId] = purpose;
+        _batchTotalBytes[batchId] = totalSize;
+        _batchStartUtc[batchId] = DateTime.UtcNow;
+        _batchBytesTransferred[batchId] = 0;
+        _batchFileCounts[batchId] = items.Count(i => !i.IsDirectory);
 
         _ = Task.Run(async () =>
         {
@@ -152,7 +187,13 @@ public sealed class RemoteSession : IDisposable
 
             foreach (var item in items)
             {
-                if (_cancelled || !_channel.IsConnected) return;
+                if (_disposed || _cancelledBatches.ContainsKey(batchId) || !_channel.IsConnected)
+                {
+                    TransferBatchCompleted?.Invoke(batchId, purpose, true);
+                    CleanupBatchTracking(batchId, keepRootPaths: false);
+                    return;
+                }
+
                 uint fileId = (uint)Interlocked.Increment(ref _nextFileId);
                 _channel.Enqueue(
                     PacketCodec.BuildFileTransferStart(SessionId, batchId, fileId, purpose, item.RelativePath, item.Size, item.IsDirectory, targetRemoteFolder),
@@ -168,11 +209,18 @@ public sealed class RemoteSession : IDisposable
                     int read;
                     while ((read = await fs.ReadAsync(buffer.AsMemory(0, buffer.Length)).ConfigureAwait(false)) > 0)
                     {
-                        if (_cancelled || !_channel.IsConnected) return;
+                        if (_disposed || _cancelledBatches.ContainsKey(batchId) || !_channel.IsConnected)
+                        {
+                            TransferBatchCompleted?.Invoke(batchId, purpose, true);
+                            CleanupBatchTracking(batchId, keepRootPaths: false);
+                            return;
+                        }
+
                         hasher.AppendData(buffer, 0, read);
                         _channel.Enqueue(PacketCodec.BuildFileTransferChunk(SessionId, fileId, offset, buffer.AsSpan(0, read)), SendPriority.Low);
                         offset += read;
                         sentTotal += read;
+                        _batchBytesTransferred[batchId] = sentTotal;
                         TransferProgress?.Invoke(batchId, sentTotal, totalSize, item.RelativePath);
                         await Task.Delay(2).ConfigureAwait(false);
                     }
@@ -184,23 +232,35 @@ public sealed class RemoteSession : IDisposable
                 }
             }
 
+            if (_disposed || _cancelledBatches.ContainsKey(batchId) || !_channel.IsConnected)
+            {
+                TransferBatchCompleted?.Invoke(batchId, purpose, true);
+                CleanupBatchTracking(batchId, keepRootPaths: false);
+                return;
+            }
+
             if (purpose == FileTransferPurpose.ClipboardPaste)
             {
                 _channel.Enqueue(PacketCodec.BuildClipboardBatchReady(SessionId, batchId, triggerPaste), SendPriority.Low);
             }
             TransferProgress?.Invoke(batchId, totalSize, totalSize, "Tamamlandı");
+            TransferBatchCompleted?.Invoke(batchId, purpose, false);
+            CleanupBatchTracking(batchId, keepRootPaths: false);
         });
+
+        return batchId;
     }
 
     public void CancelTransfers(uint batchId)
     {
-        _cancelled = true;
+        _cancelledBatches[batchId] = true;
+        CleanupIncomingFilesForBatch(batchId);
         _channel.Enqueue(PacketCodec.BuildFileTransferCancel(SessionId, batchId), SendPriority.High);
+        TransferBatchCompleted?.Invoke(batchId, _batchPurposes.GetValueOrDefault(batchId, FileTransferPurpose.DirectDownload), true);
     }
 
     public void EndSession()
     {
-        _cancelled = true;
         _channel.Enqueue(PacketCodec.BuildSessionEnd(SessionId, "Teknisyen bağlantıyı kapattı."), SendPriority.High);
     }
 
@@ -226,9 +286,22 @@ public sealed class RemoteSession : IDisposable
                 ClipboardFilesAnnounced?.Invoke(bid, total, files);
                 break;
             }
+            case PacketType.TransferBatchInfo:
+            {
+                var (_, bid, purpose, totalBytes, fileCount) = PacketCodec.ReadTransferBatchInfo(payload);
+                _batchTotalBytes[bid] = totalBytes;
+                _batchPurposes[bid] = purpose;
+                _batchFileCounts[bid] = fileCount;
+                _batchStartUtc.TryAdd(bid, DateTime.UtcNow);
+                break;
+            }
             case PacketType.FileTransferStart:
             {
                 var (_, bid, fid, purpose, relPath, totalSize, isDir, _) = PacketCodec.ReadFileTransferStart(payload);
+                if (_disposed || _cancelledBatches.ContainsKey(bid)) return;
+                _batchPurposes.TryAdd(bid, purpose);
+                _batchStartUtc.TryAdd(bid, DateTime.UtcNow);
+
                 string baseDir = _batchBaseDirs.GetOrAdd(bid, _ => Path.Combine(Path.GetTempPath(), "AtoRemoteSupport_TechIn", bid.ToString()));
                 Directory.CreateDirectory(baseDir);
 
@@ -254,6 +327,9 @@ public sealed class RemoteSession : IDisposable
                 string? parent = Path.GetDirectoryName(safeDest);
                 if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
 
+                if (purpose == FileTransferPurpose.DirectDownload)
+                    safeDest = TransferPathHelper.GetUniqueFilePath(safeDest);
+
                 _incomingFiles[fid] = new IncomingFile
                 {
                     BatchId = bid,
@@ -269,6 +345,7 @@ public sealed class RemoteSession : IDisposable
             {
                 var (_, fid, offset, data) = PacketCodec.ReadFileTransferChunk(payload);
                 if (!_incomingFiles.TryGetValue(fid, out var st)) return;
+                if (_disposed || _cancelledBatches.ContainsKey(st.BatchId)) return;
                 if (st.Stream.Position != offset) st.Stream.Seek(offset, SeekOrigin.Begin);
                 st.Stream.Write(data, 0, data.Length);
                 st.Hasher.AppendData(data);
@@ -295,9 +372,24 @@ public sealed class RemoteSession : IDisposable
                 }
                 break;
             }
+            case PacketType.TransferBatchComplete:
+            {
+                var (_, bid, purpose, cancelled) = PacketCodec.ReadTransferBatchComplete(payload);
+                if (cancelled)
+                {
+                    _cancelledBatches[bid] = true;
+                    CleanupIncomingFilesForBatch(bid);
+                }
+                TransferBatchCompleted?.Invoke(bid, purpose, cancelled);
+                CleanupBatchTracking(bid, keepRootPaths: purpose == FileTransferPurpose.ClipboardPaste && !cancelled);
+                break;
+            }
             case PacketType.ClipboardBatchReady:
             {
                 var (_, bid, _) = PacketCodec.ReadClipboardBatchReady(payload);
+                if (_batchPurposes.GetValueOrDefault(bid, FileTransferPurpose.ClipboardPaste) != FileTransferPurpose.ClipboardPaste)
+                    break;
+                _batchPurposes.TryRemove(bid, out _);
                 if (_batchRootPaths.TryRemove(bid, out var roots) && roots.Count > 0)
                 {
                     string[] valid;
@@ -366,13 +458,43 @@ public sealed class RemoteSession : IDisposable
         return result;
     }
 
+    private void CleanupIncomingFilesForBatch(uint batchId)
+    {
+        foreach (var kv in _incomingFiles)
+        {
+            if (kv.Value.BatchId == batchId && _incomingFiles.TryRemove(kv.Key, out var st))
+            {
+                try { st.Hasher.Dispose(); } catch { }
+                try { st.Stream.Dispose(); } catch { }
+                try { if (File.Exists(st.DestPath)) File.Delete(st.DestPath); } catch { }
+            }
+        }
+    }
+
+    private void CleanupBatchTracking(uint batchId, bool keepRootPaths)
+    {
+        _batchBaseDirs.TryRemove(batchId, out _);
+        _batchBytesTransferred.TryRemove(batchId, out _);
+        _batchTotalBytes.TryRemove(batchId, out _);
+        _batchStartUtc.TryRemove(batchId, out _);
+        _batchFileCounts.TryRemove(batchId, out _);
+        if (!keepRootPaths)
+        {
+            _batchRootPaths.TryRemove(batchId, out _);
+            _batchPurposes.TryRemove(batchId, out _);
+        }
+    }
+
     public void Dispose()
     {
-        _cancelled = true;
-        foreach (var f in _incomingFiles.Values)
+        _disposed = true;
+        foreach (var kv in _incomingFiles)
         {
-            try { f.Hasher.Dispose(); } catch { }
-            try { f.Stream.Dispose(); } catch { }
+            if (_incomingFiles.TryRemove(kv.Key, out var f))
+            {
+                try { f.Hasher.Dispose(); } catch { }
+                try { f.Stream.Dispose(); } catch { }
+            }
         }
         _incomingFiles.Clear();
     }

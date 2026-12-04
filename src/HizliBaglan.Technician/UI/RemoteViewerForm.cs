@@ -3,6 +3,7 @@ using System.Drawing;
 using System.Runtime.InteropServices;
 using HizliBaglan.Core.Protocol;
 using HizliBaglan.Core.Security;
+using HizliBaglan.Core.Transfer;
 using HizliBaglan.Technician.Services;
 
 namespace HizliBaglan.Technician.UI;
@@ -31,18 +32,21 @@ public sealed class RemoteViewerForm : Form
     private readonly Panel _pnlTransferBar = new();
     private readonly ProgressBar _transferProgress = new();
     private readonly Label _lblTransferText = new();
+    private readonly Button _btnCancelTransfer = new();
     private readonly System.Windows.Forms.Timer _statsTimer = new() { Interval = 1000 };
     private readonly System.Windows.Forms.Timer _nudgeCooldownTimer = new() { Interval = 1000 };
     private readonly HashSet<ushort> _pressedKeys = [];
     private readonly KeyUpMessageFilter _keyUpFilter;
 
     private ChatForm? _chatForm;
+    private FileManagerForm? _fileManagerForm;
     private int _unreadChatCount;
     private int _nudgeCooldownRemaining;
     private bool _viewOnlyMode;
     private bool _adjustingToolbarHeight;
     private Point _lastSentMouseClientPt = new(-1, -1);
     private uint _pendingPromptBatchId;
+    private uint _activeTransferBatchId;
     private long _pendingPromptTotalBytes;
     private bool _clipboardFromRemote;
     private DateTime _suppressClipUntilUtc = DateTime.MinValue;
@@ -209,11 +213,7 @@ public sealed class RemoteViewerForm : Form
         });
         flowLeft.Controls.Add(btnTaskMgr);
 
-        var btnFiles = MakeToolBtn("Dosya Yöneticisi", 106, () =>
-        {
-            using var fm = new FileManagerForm(_session);
-            fm.ShowDialog(this);
-        }, Color.FromArgb(46, 115, 220));
+        var btnFiles = MakeToolBtn("Dosya Yöneticisi", 106, OpenOrFocusFileManager, Color.FromArgb(46, 115, 220));
         flowLeft.Controls.Add(btnFiles);
 
         var btnRefresh = MakeToolBtn("Yenile", 52, () => _session.SendSpecialAction(SpecialActionKind.RefreshKeyFrame));
@@ -276,16 +276,46 @@ public sealed class RemoteViewerForm : Form
 
         // Bottom transfer bar
         _pnlTransferBar.Dock = DockStyle.Bottom;
-        _pnlTransferBar.Height = 28;
+        _pnlTransferBar.Height = 32;
         _pnlTransferBar.BackColor = Color.FromArgb(30, 35, 44);
         _pnlTransferBar.Visible = false;
-        _pnlTransferBar.Padding = new Padding(10, 4, 10, 4);
-        _transferProgress.Dock = DockStyle.Right;
-        _transferProgress.Width = 220;
+        _pnlTransferBar.Padding = new Padding(10, 3, 10, 3);
+
+        var transferLayout = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            RowCount = 1,
+            ColumnCount = 3,
+            Margin = Padding.Empty,
+            Padding = Padding.Empty,
+            BackColor = Color.Transparent
+        };
+        transferLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+        transferLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+        transferLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 220));
+        transferLayout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+
         _lblTransferText.Dock = DockStyle.Fill;
         _lblTransferText.TextAlign = ContentAlignment.MiddleLeft;
-        _pnlTransferBar.Controls.Add(_lblTransferText);
-        _pnlTransferBar.Controls.Add(_transferProgress);
+        _lblTransferText.AutoEllipsis = true;
+        transferLayout.Controls.Add(_lblTransferText, 0, 0);
+
+        _transferProgress.Dock = DockStyle.Fill;
+        _transferProgress.Margin = new Padding(6, 3, 6, 3);
+        transferLayout.Controls.Add(_transferProgress, 1, 0);
+
+        _btnCancelTransfer.Text = "İptal";
+        _btnCancelTransfer.Size = new Size(64, 24);
+        _btnCancelTransfer.Margin = new Padding(2, 1, 0, 1);
+        StyleToolbarBtn(_btnCancelTransfer, Color.FromArgb(180, 45, 55));
+        _btnCancelTransfer.Click += (_, _) =>
+        {
+            if (_activeTransferBatchId != 0)
+                _session.CancelTransfers(_activeTransferBatchId);
+        };
+        transferLayout.Controls.Add(_btnCancelTransfer, 2, 0);
+
+        _pnlTransferBar.Controls.Add(transferLayout);
         Controls.Add(_pnlTransferBar);
 
         // Canvas
@@ -357,29 +387,49 @@ public sealed class RemoteViewerForm : Form
             });
         };
 
-        _session.ClipboardFilesDownloaded += (_, localPaths) =>
+        _session.ClipboardFilesDownloaded += (batchId, localPaths) =>
         {
             if (IsDisposed) return;
             BeginInvoke(() =>
             {
+                if (IsDisposed) return;
                 _suppressClipUntilUtc = DateTime.UtcNow.AddMilliseconds(800);
                 _clipboardFromRemote = true;
                 var col = new StringCollection();
                 col.AddRange(localPaths);
                 RetryClipboard(() => System.Windows.Forms.Clipboard.SetFileDropList(col));
+                if (_activeTransferBatchId == batchId)
+                    _activeTransferBatchId = 0;
                 _pnlTransferBar.Visible = false;
             });
         };
 
-        _session.TransferProgress += (_, done, total, name) =>
+        _session.TransferProgress += (batchId, done, total, name) =>
         {
             if (IsDisposed) return;
             BeginInvoke(() =>
             {
+                if (IsDisposed) return;
+                _activeTransferBatchId = batchId;
                 int pct = total > 0 ? (int)Math.Clamp((done * 100) / total, 0, 100) : 100;
                 _pnlTransferBar.Visible = pct < 100;
                 _transferProgress.Value = pct;
-                _lblTransferText.Text = $"Dosya aktarımı ({pct}%): {name}";
+                double speed = _session.GetBatchSpeedBytesPerSec(batchId);
+                _lblTransferText.Text = $"Dosya aktarımı ({pct}% | {TransferPathHelper.FormatTransferSpeed(speed)}): {name}";
+            });
+        };
+
+        _session.TransferBatchCompleted += (batchId, _, _) =>
+        {
+            if (IsDisposed) return;
+            BeginInvoke(() =>
+            {
+                if (IsDisposed) return;
+                if (_activeTransferBatchId == batchId || _activeTransferBatchId == 0)
+                {
+                    _activeTransferBatchId = 0;
+                    _pnlTransferBar.Visible = false;
+                }
             });
         };
 
@@ -496,7 +546,9 @@ public sealed class RemoteViewerForm : Form
         if (_viewOnlyMode) return;
         if (e.Data?.GetData(DataFormats.FileDrop) is string[] files && files.Length > 0)
         {
-            _session.UploadPaths(files, triggerPaste: true);
+            uint batchId = _session.UploadPaths(files, triggerPaste: true);
+            if (batchId != 0)
+                _activeTransferBatchId = batchId;
         }
     }
 
@@ -570,6 +622,24 @@ public sealed class RemoteViewerForm : Form
             _btnViewOnly.BackColor = Color.FromArgb(52, 62, 80);
             _canvas.Cursor = Cursors.Default;
         }
+    }
+
+    private void OpenOrFocusFileManager()
+    {
+        if (_fileManagerForm is { IsDisposed: false })
+        {
+            if (!_fileManagerForm.Visible)
+                _fileManagerForm.Show(this);
+            if (_fileManagerForm.WindowState == FormWindowState.Minimized)
+                _fileManagerForm.WindowState = FormWindowState.Normal;
+            _fileManagerForm.BringToFront();
+            _fileManagerForm.Activate();
+            return;
+        }
+
+        _fileManagerForm = new FileManagerForm(_session);
+        _fileManagerForm.FormClosed += (_, _) => _fileManagerForm = null;
+        _fileManagerForm.Show(this);
     }
 
     private void EnsureChatForm()
@@ -685,7 +755,9 @@ public sealed class RemoteViewerForm : Form
                 {
                     var arr = new string[list.Count];
                     list.CopyTo(arr, 0);
-                    _session.UploadPaths(arr, triggerPaste: true);
+                    uint batchId = _session.UploadPaths(arr, triggerPaste: true);
+                    if (batchId != 0)
+                        _activeTransferBatchId = batchId;
                     return true;
                 }
             }
@@ -755,6 +827,12 @@ public sealed class RemoteViewerForm : Form
             _chatForm.Close();
             _chatForm.Dispose();
             _chatForm = null;
+        }
+        if (_fileManagerForm is not null && !_fileManagerForm.IsDisposed)
+        {
+            _fileManagerForm.Close();
+            _fileManagerForm.Dispose();
+            _fileManagerForm = null;
         }
         if (!_closingBySessionEnd)
         {

@@ -260,6 +260,9 @@ public static class PacketCodec
             PacketType.DirListRequest or
             PacketType.DirListResponse or
             PacketType.DirectDownloadRequest or
+            PacketType.DirectDownloadMultiRequest or
+            PacketType.TransferBatchInfo or
+            PacketType.TransferBatchComplete or
             PacketType.ChatMessage or
             PacketType.ScreenNudge;
 
@@ -890,6 +893,81 @@ public static class PacketCodec
     {
         var r = new BinaryPacketReader(payload);
         return (r.ReadUInt32(), r.ReadUInt32(), r.ReadString());
+    }
+
+    public static byte[] BuildDirectDownloadMultiRequest(uint sessionId, uint batchId, IReadOnlyList<string> remotePaths)
+    {
+        int count = remotePaths?.Count ?? 0;
+        var w = new BinaryPacketWriter(64 + count * 64);
+        w.WriteUInt32(sessionId);
+        w.WriteUInt32(batchId);
+        w.WriteInt32(count);
+        if (remotePaths is not null)
+        {
+            foreach (string path in remotePaths)
+            {
+                w.WriteString(path ?? string.Empty);
+            }
+        }
+        return w.Build(PacketType.DirectDownloadMultiRequest);
+    }
+
+    public static (uint SessionId, uint BatchId, List<string> RemotePaths) ReadDirectDownloadMultiRequest(ReadOnlySpan<byte> payload)
+    {
+        var r = new BinaryPacketReader(payload);
+        uint sessionId = r.ReadUInt32();
+        uint batchId = r.ReadUInt32();
+        int count = Math.Clamp(r.ReadInt32(), 0, 10000);
+        var remotePaths = new List<string>(count);
+        for (int i = 0; i < count; i++)
+        {
+            remotePaths.Add(r.ReadString());
+        }
+        return (sessionId, batchId, remotePaths);
+    }
+
+    public static byte[] BuildTransferBatchInfo(uint sessionId, uint batchId, FileTransferPurpose purpose, long totalBytes, int fileCount)
+    {
+        var w = new BinaryPacketWriter(32);
+        w.WriteUInt32(sessionId);
+        w.WriteUInt32(batchId);
+        w.WriteByte((byte)purpose);
+        w.WriteInt64(totalBytes);
+        w.WriteInt32(fileCount);
+        return w.Build(PacketType.TransferBatchInfo);
+    }
+
+    public static (uint SessionId, uint BatchId, FileTransferPurpose Purpose, long TotalBytes, int FileCount)
+        ReadTransferBatchInfo(ReadOnlySpan<byte> payload)
+    {
+        var r = new BinaryPacketReader(payload);
+        return (
+            r.ReadUInt32(),
+            r.ReadUInt32(),
+            (FileTransferPurpose)r.ReadByte(),
+            r.ReadInt64(),
+            r.ReadInt32());
+    }
+
+    public static byte[] BuildTransferBatchComplete(uint sessionId, uint batchId, FileTransferPurpose purpose, bool cancelled)
+    {
+        var w = new BinaryPacketWriter(16);
+        w.WriteUInt32(sessionId);
+        w.WriteUInt32(batchId);
+        w.WriteByte((byte)purpose);
+        w.WriteBool(cancelled);
+        return w.Build(PacketType.TransferBatchComplete);
+    }
+
+    public static (uint SessionId, uint BatchId, FileTransferPurpose Purpose, bool Cancelled)
+        ReadTransferBatchComplete(ReadOnlySpan<byte> payload)
+    {
+        var r = new BinaryPacketReader(payload);
+        return (
+            r.ReadUInt32(),
+            r.ReadUInt32(),
+            (FileTransferPurpose)r.ReadByte(),
+            r.ReadBool());
     }
 
     public static byte[] BuildChatMessage(uint sessionId, string senderName, string text, long sentUnixMs)

@@ -70,7 +70,7 @@ public sealed class WebSocketChannel : IAsyncDisposable
     public static SendPriority GetDefaultPriority(PacketType type) => type switch
     {
         PacketType.VideoFrame => SendPriority.Normal,
-        PacketType.FileTransferChunk or PacketType.FileTransferStart or PacketType.FileTransferComplete or PacketType.DirListResponse => SendPriority.Low,
+        PacketType.FileTransferChunk or PacketType.FileTransferStart or PacketType.FileTransferComplete or PacketType.DirListResponse or PacketType.TransferBatchInfo or PacketType.TransferBatchComplete => SendPriority.Low,
         _ => SendPriority.High
     };
 
